@@ -1,0 +1,30 @@
+{
+  "name": "boq-wiz-backend",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/server.ts",
+    "dev:watch": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "NODE_ENV=production tsx src/server.ts",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test src/utils/measurement.test.ts src/utils/accounting.test.ts"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "decimal.js": "^10.6.0",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "firebase-admin": "^14.5.1",
+    "mongoose": "^8.13.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2"
+  }
+}
