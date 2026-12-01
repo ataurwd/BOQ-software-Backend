@@ -1093,6 +1093,17 @@ const idempotencyKeySchema = buildSchema(
 );
 idempotencyKeySchema.index({ companyId: 1, idempotencyKey: 1 }, { unique: true });
 
+// 56. System Defaults (Database-stored templates for new companies & lookups)
+const systemDefaultSchema = buildSchema(
+  {
+    key: { type: String, required: true, unique: true },
+    data: { type: Schema.Types.Mixed, required: true },
+    updatedAt: { type: Date, default: Date.now, required: true },
+  },
+  'system_defaults'
+);
+
+export const SystemDefaultModel = mongoose.models.SystemDefault || mongoose.model('SystemDefault', systemDefaultSchema);
 export const CompanyModel = mongoose.models.Company || mongoose.model('Company', companySchema);
 export const CompanySettingsModel = mongoose.models.CompanySettings || mongoose.model('CompanySettings', companySettingsSchema);
 export const UserModel = mongoose.models.User || mongoose.model('User', userSchema);

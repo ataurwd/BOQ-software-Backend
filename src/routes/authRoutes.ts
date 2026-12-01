@@ -6,6 +6,8 @@ import {
   CompanyModel,
   CompanyMembershipModel,
   CompanySettingsModel,
+  RoleModel,
+  ProjectModel,
   AuditLogModel,
   ActivityHistoryModel,
   createDoc,
@@ -23,10 +25,52 @@ import {
   setSessionCookie,
   clearSessionCookie,
 } from '../middleware/auth.ts';
-import { bootstrapCompanyDefaults, ensureSystemRolesBootstrapped } from '../db/bootstrap.ts';
-import { SYSTEM_ROLES } from '../utils/rbac.ts';
+import { bootstrapCompanyDefaults } from '../db/bootstrap.ts';
+import { parseRolePermissions } from '../utils/rbac.ts';
 
 export const authRouter = Router();
+
+async function loadRoleInfo(code: string): Promise<{ code: string; name: string; permissions: string[] }> {
+  const roleDoc = normalizeDoc<any>(await RoleModel.findOne({ code }).lean());
+  if (!roleDoc) {
+    return { code, name: code, permissions: [] };
+  }
+  return {
+    code: roleDoc.code,
+    name: roleDoc.name,
+    permissions: parseRolePermissions(roleDoc.permissionsJson),
+  };
+}
+
+authRouter.get('/demo-meta', async (_req, res) => {
+  try {
+    const demoCompany = normalizeDoc<any>(await CompanyModel.findOne({ isDemo: true }).lean());
+    if (!demoCompany) {
+      return res.json({ available: false, roles: [] });
+    }
+    const [memRows, roleDocs, projectRows] = await Promise.all([
+      CompanyMembershipModel.find({ companyId: demoCompany.id, status: 'active' }).lean(),
+      RoleModel.find({}).lean(),
+      ProjectModel.find({ companyId: demoCompany.id }).select('name').limit(4).lean(),
+    ]);
+    const roleMap = new Map(normalizeDocs<any>(roleDocs).map((r) => [r.code, r.name]));
+    const uniqueRoleCodes = Array.from(new Set(memRows.map((m: any) => String(m.roleCode))));
+    const roles = uniqueRoleCodes.map((code) => ({
+      roleCode: code,
+      roleName: roleMap.get(code) || code,
+    }));
+    const projectNames = projectRows.map((p: any) => p.name).filter(Boolean);
+    res.json({
+      available: roles.length > 0,
+      companyName: demoCompany.name,
+      projectNames,
+      roles,
+    });
+  } catch (error) {
+    console.error('Demo meta failed:', error);
+    res.status(500).json({ error: 'Failed to load demo metadata' });
+  }
+});
 
 authRouter.post('/demo-session', async (req, res) => {
   try {
@@ -74,7 +118,7 @@ authRouter.post('/demo-session', async (req, res) => {
     setSessionCookie(res, token, true, req);
     await UserModel.updateOne({ _id: picked.userId }, { $set: { lastLoginAt: new Date() } });
 
-    const roleDef = SYSTEM_ROLES.find((r) => r.code === picked.roleCode);
+    const roleDef = await loadRoleInfo(picked.roleCode);
     res.json({
       token,
       user: {
@@ -82,8 +126,8 @@ authRouter.post('/demo-session', async (req, res) => {
         email: picked.email,
         fullName: picked.fullName,
         roleCode: picked.roleCode,
-        roleName: roleDef?.name || picked.roleCode,
-        permissions: roleDef?.permissions || [],
+        roleName: roleDef.name,
+        permissions: roleDef.permissions,
       },
       company: demoCompany,
     });
@@ -102,7 +146,6 @@ const loginSchema = z.object({
 
 authRouter.post('/login', async (req, res) => {
   try {
-    await ensureSystemRolesBootstrapped();
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid login credentials format' });
@@ -120,10 +163,10 @@ authRouter.post('/login', async (req, res) => {
     }
 
     if (userRow.twoFactorEnabled) {
-      if (!twoFactorCode || twoFactorCode !== (userRow.twoFactorCode || '482910')) {
+      if (!twoFactorCode || !userRow.twoFactorCode || twoFactorCode !== userRow.twoFactorCode) {
         return res.status(200).json({
           requires2FA: true,
-          message: 'Two-factor verification code required (demo authenticator code: 482910).',
+          message: 'Two-factor verification code required.',
         });
       }
     }
@@ -163,7 +206,7 @@ authRouter.post('/login', async (req, res) => {
       ipAddress: req.ip || '',
     });
 
-    const roleDef = SYSTEM_ROLES.find((r) => r.code === activeMem.roleCode);
+    const roleDef = await loadRoleInfo(activeMem.roleCode);
     res.json({
       token,
       user: {
@@ -171,8 +214,8 @@ authRouter.post('/login', async (req, res) => {
         email: userRow.email,
         fullName: userRow.fullName,
         roleCode: activeMem.roleCode,
-        roleName: roleDef?.name || activeMem.roleCode,
-        permissions: roleDef?.permissions || [],
+        roleName: roleDef.name,
+        permissions: roleDef.permissions,
       },
       companyId: company.id,
       company,
@@ -193,7 +236,6 @@ const registerSchema = z.object({
 
 authRouter.post('/register', async (req, res) => {
   try {
-    await ensureSystemRolesBootstrapped();
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Please provide valid company name, full name, email, and password (min 6 chars).' });
@@ -255,7 +297,7 @@ authRouter.post('/register', async (req, res) => {
     });
     setSessionCookie(res, token, true, req);
 
-    const roleDef = SYSTEM_ROLES.find((r) => r.code === 'owner')!;
+    const roleDef = await loadRoleInfo('owner');
     res.status(201).json({
       token,
       user: {
@@ -401,7 +443,7 @@ authRouter.get('/session', async (req, res) => {
       return res.json({ authenticated: false });
     }
 
-    const roleDef = SYSTEM_ROLES.find((r) => r.code === activeMem.roleCode);
+    const roleDef = await loadRoleInfo(activeMem.roleCode);
     return res.json({
       authenticated: true,
       user: {
@@ -412,8 +454,8 @@ authRouter.get('/session', async (req, res) => {
         twoFactorEnabled: userRow.twoFactorEnabled || false,
         emailVerified: userRow.emailVerified ?? true,
         roleCode: activeMem.roleCode,
-        roleName: roleDef?.name || activeMem.roleCode,
-        permissions: roleDef?.permissions || [],
+        roleName: roleDef.name,
+        permissions: roleDef.permissions,
       },
       company,
       settings,
@@ -456,7 +498,7 @@ authRouter.get('/me', requireAuth, async (req: AuthRequest, res) => {
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
-    const roleDef = SYSTEM_ROLES.find((r) => r.code === u.roleCode);
+    const roleDef = await loadRoleInfo(u.roleCode);
     res.json({
       user: {
         id: u.userId,
@@ -466,8 +508,8 @@ authRouter.get('/me', requireAuth, async (req: AuthRequest, res) => {
         twoFactorEnabled: userRow?.twoFactorEnabled || false,
         emailVerified: userRow?.emailVerified ?? true,
         roleCode: u.roleCode,
-        roleName: roleDef?.name || u.roleCode,
-        permissions: roleDef?.permissions || [],
+        roleName: roleDef.name,
+        permissions: roleDef.permissions,
       },
       company,
       settings,
@@ -485,6 +527,8 @@ authRouter.patch('/profile', requireAuth, async (req: AuthRequest, res) => {
     const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : undefined;
     const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : undefined;
     const twoFactorEnabled = typeof req.body?.twoFactorEnabled === 'boolean' ? req.body.twoFactorEnabled : undefined;
+    const nextTwoFactorCode =
+      twoFactorEnabled === true ? crypto.randomInt(100000, 999999).toString() : twoFactorEnabled === false ? '' : undefined;
 
     await UserModel.updateOne(
       { _id: u.userId },
@@ -493,14 +537,14 @@ authRouter.patch('/profile', requireAuth, async (req: AuthRequest, res) => {
           ...(fullName ? { fullName } : {}),
           ...(phone !== undefined ? { phone } : {}),
           ...(twoFactorEnabled !== undefined
-            ? { twoFactorEnabled, twoFactorCode: twoFactorEnabled ? '482910' : '' }
+            ? { twoFactorEnabled, twoFactorCode: nextTwoFactorCode }
             : {}),
           updatedAt: new Date(),
         },
       }
     );
 
-    res.json({ ok: true });
+    res.json({ ok: true, ...(nextTwoFactorCode ? { twoFactorCode: nextTwoFactorCode } : {}) });
   } catch (error) {
     console.error('Update profile error:', error);
     res.status(500).json({ error: 'Failed to update profile' });

@@ -5,6 +5,7 @@ import {
   CompanyModel,
   CompanySettingsModel,
   CompanyMembershipModel,
+  RoleModel,
   UserModel,
   ClientModel,
   SupplierModel,
@@ -19,6 +20,7 @@ import {
   QuotationItemModel,
   PurchaseOrderModel,
   PurchaseOrderItemModel,
+  ExpenseCategoryModel,
   ExpenseModel,
   ExpenseApprovalModel,
   InvoiceModel,
@@ -35,6 +37,7 @@ import {
   IdempotencyKeyModel,
   VariationOrderModel,
   OverheadAllocationModel,
+  SystemDefaultModel,
   ActivityHistoryModel,
   AuditLogModel,
   NotificationModel,
@@ -54,7 +57,7 @@ import {
   validatePaymentAllocation,
   isDateInClosedFiscalPeriod,
 } from '../utils/accounting.ts';
-import { roleHasPermission } from '../utils/rbac.ts';
+import { hasPermission, parseRolePermissions } from '../utils/rbac.ts';
 
 export const financeRouter = Router();
 financeRouter.use(requireAuth);
@@ -285,7 +288,7 @@ financeRouter.get('/dashboard', requirePermission('dashboard.view'), async (req:
     }
     const projectStatusBreakdown = Array.from(statusMap.entries()).map(([name, count]) => ({ name, count }));
 
-    const canSeeFinancials = roleHasPermission(u.roleCode, 'dashboard.financial');
+    const canSeeFinancials = hasPermission(u.permissions, 'dashboard.financial');
 
     res.json({
       canSeeFinancials,
@@ -629,7 +632,7 @@ financeRouter.get('/quotations', requirePermission('quotations.view'), async (re
     const projMap = new Map(normalizeDocs<any>(projRaw).map((p) => [p.id, p]));
     const cliMap = new Map(normalizeDocs<any>(cliRaw).map((c) => [c.id, c]));
     const allItems = normalizeDocs<any>(itemRaw);
-    const canExposeCost = roleHasPermission(u.roleCode, 'quotations.expose_cost');
+    const canExposeCost = hasPermission(u.permissions, 'quotations.expose_cost');
 
     const enriched = normalizeDocs<any>(qtnRaw)
       .map((q) => {
@@ -738,7 +741,7 @@ financeRouter.post('/quotations', requirePermission('quotations.edit'), async (r
     const today = new Date().toISOString().slice(0, 10);
     const validUntil = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 
-    const canExpose = roleHasPermission(u.roleCode, 'quotations.expose_cost') && Boolean(exposeInternalCost);
+    const canExpose = hasPermission(u.permissions, 'quotations.expose_cost') && Boolean(exposeInternalCost);
     const gtNum = grandTotal.toDecimalPlaces(2).toNumber();
 
     const created = await runInTransaction(async (session) => {
@@ -2727,6 +2730,50 @@ financeRouter.get('/financial-statements', requirePermission('ledger.view'), asy
   }
 });
 
+// System Lookups & RBAC Metadata (loaded from MongoDB)
+financeRouter.get('/roles', async (_req, res) => {
+  try {
+    const roleDocs = normalizeDocs<any>(await RoleModel.find({}).lean());
+    res.json(
+      roleDocs.map((r) => ({
+        code: r.code,
+        name: r.name,
+        description: r.description || '',
+        permissions: parseRolePermissions(r.permissionsJson),
+      }))
+    );
+  } catch {
+    res.status(500).json({ error: 'Failed to load roles' });
+  }
+});
+
+financeRouter.get('/expense-categories', async (req: AuthRequest, res) => {
+  try {
+    const u = req.authUser!;
+    const rows = normalizeDocs<any>(
+      await ExpenseCategoryModel.find({ companyId: u.companyId, isActive: { $ne: false } })
+        .sort({ code: 1 })
+        .lean()
+    );
+    res.json(rows);
+  } catch {
+    res.status(500).json({ error: 'Failed to load expense categories' });
+  }
+});
+
+financeRouter.get('/lookups', async (_req, res) => {
+  try {
+    const catalog = (await SystemDefaultModel.findOne({ key: 'project_catalog' }).lean()) as any;
+    const data = catalog?.data || {};
+    res.json({
+      projectTypes: Array.isArray(data.projectTypes) ? data.projectTypes : [],
+      projectStatuses: Array.isArray(data.projectStatuses) ? data.projectStatuses : [],
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to load system lookups' });
+  }
+});
+
 // Users & RBAC Management
 financeRouter.get('/users', requirePermission('users.manage'), async (req: AuthRequest, res) => {
   try {
@@ -2764,18 +2811,22 @@ financeRouter.get('/users', requirePermission('users.manage'), async (req: AuthR
 financeRouter.post('/users/invite', requirePermission('users.manage'), async (req: AuthRequest, res) => {
   try {
     const u = req.authUser!;
-    const { email, fullName, roleCode = 'estimator', department = 'Quantity Surveying', password } = req.body;
+    const { email, fullName, roleCode = 'estimator', department = '', password } = req.body;
     if (!email || !fullName) return res.status(400).json({ error: 'Email and full name are required' });
     const emailLower = String(email).trim().toLowerCase();
 
     let existingUser = normalizeDoc<any>(await UserModel.findOne({ email: emailLower }).lean());
     if (!existingUser) {
+      const initialPassword =
+        typeof password === 'string' && password.length >= 6
+          ? password
+          : crypto.randomBytes(12).toString('base64url');
       existingUser = await createDoc<any>(UserModel, {
         uid: `invited-${crypto.randomUUID()}`,
         email: emailLower,
         username: emailLower.split('@')[0],
         fullName: String(fullName).trim(),
-        passwordHash: hashPassword(password || 'BoqWizInvite#2026'),
+        passwordHash: hashPassword(initialPassword),
         emailVerified: true,
         isActive: true,
       });

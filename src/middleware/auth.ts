@@ -5,10 +5,11 @@ import {
   UserModel,
   CompanyMembershipModel,
   CompanyModel,
+  RoleModel,
   normalizeDoc,
   normalizeDocs,
 } from '../db/models.ts';
-import { roleHasPermission } from '../utils/rbac.ts';
+import { hasPermission, parseRolePermissions } from '../utils/rbac.ts';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -37,6 +38,7 @@ export interface AuthRequest extends Request {
     companyId: string;
     companyName: string;
     roleCode: string;
+    permissions: string[];
     isDemo: boolean;
   };
 }
@@ -192,6 +194,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
         return res.status(403).json({ error: 'Access denied for this company workspace' });
       }
 
+      const roleDoc = normalizeDoc<any>(await RoleModel.findOne({ code: membership.roleCode }).lean());
       req.authUser = {
         userId: userRow.id,
         uid: userRow.uid,
@@ -200,6 +203,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
         companyId: company.id,
         companyName: company.name,
         roleCode: membership.roleCode,
+        permissions: parseRolePermissions(roleDoc?.permissionsJson),
         isDemo: Boolean(company.isDemo),
       };
       return next();
@@ -285,6 +289,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       };
     }
 
+    const roleDoc = normalizeDoc<any>(await RoleModel.findOne({ code: activeMembership.roleCode }).lean());
     req.authUser = {
       userId: upsertedUser.id,
       uid: upsertedUser.uid,
@@ -293,6 +298,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       companyId: activeMembership.companyId,
       companyName: activeMembership.companyName,
       roleCode: activeMembership.roleCode,
+      permissions: parseRolePermissions(roleDoc?.permissionsJson),
       isDemo: activeMembership.isDemo,
     };
     return next();
@@ -307,7 +313,7 @@ export const requirePermission = (permission: string) => {
     if (!req.authUser) {
       return res.status(401).json({ error: 'Authentication required' });
     }
-    if (!roleHasPermission(req.authUser.roleCode, permission)) {
+    if (!hasPermission(req.authUser.permissions, permission)) {
       return res.status(403).json({ error: `Insufficient permissions (${permission} required)` });
     }
     return next();
