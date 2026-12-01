@@ -9,6 +9,7 @@ function resolveFirebaseProjectId(): string | undefined {
   }
   const candidates = [
     path.resolve(import.meta.dirname, '../../firebase-applet-config.json'),
+    path.resolve(import.meta.dirname, '../../../firebase-applet-config.json'),
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
   ];
   for (const filePath of candidates) {

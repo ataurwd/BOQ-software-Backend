@@ -1,5 +1,8 @@
 import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
+import { env } from '../config/env.ts';
+import { CacheKeys, warmCache } from '../lib/cache.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import {
   UserModel,
@@ -7,40 +10,40 @@ import {
   CompanyModel,
   RoleModel,
   normalizeDoc,
-  normalizeDocs,
 } from '../db/models.ts';
 import { hasPermission, parseRolePermissions } from '../utils/rbac.ts';
 
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+const ROLE_CACHE_TTL_MS = 120_000;
+const AUTH_CTX_CACHE_TTL_MS = 60_000;
 
-function getSessionSecret(): string {
-  return process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : EPHEMERAL_SECRET;
-}
-
-export interface SessionPayload {
+export interface JwtClaims {
+  sub: string;
   userId: string;
   uid: string;
   email: string;
+  fullName?: string;
   companyId: string;
+  companyName?: string;
   roleCode: string;
   isDemo: boolean;
-  exp: number;
+  iat?: number;
+  exp?: number;
+}
+
+export interface AuthUserContext {
+  userId: string;
+  uid: string;
+  email: string;
+  fullName: string;
+  companyId: string;
+  companyName: string;
+  roleCode: string;
+  permissions: string[];
+  isDemo: boolean;
 }
 
 export interface AuthRequest extends Request {
-  authUser?: {
-    userId: string;
-    uid: string;
-    email: string;
-    fullName: string;
-    companyId: string;
-    companyName: string;
-    roleCode: string;
-    permissions: string[];
-    isDemo: boolean;
-  };
+  authUser?: AuthUserContext;
 }
 
 export function hashPassword(password: string): string {
@@ -56,31 +59,92 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(Buffer.from(candidate, 'hex'), Buffer.from(original, 'hex'));
 }
 
-export function signSessionToken(payload: Omit<SessionPayload, 'exp'>, ttlSeconds = 60 * 60 * 24 * 7): string {
-  const fullPayload: SessionPayload = {
-    ...payload,
-    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
-  };
-  const encoded = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
-  return `bwz.${encoded}.${sig}`;
+/** Issues a standard HS256 JWT token carrying identity and workspace claims. */
+export function signJwtToken(
+  payload: Omit<JwtClaims, 'sub' | 'iat' | 'exp'>,
+  ttlSeconds = env.jwtExpiresInSeconds
+): string {
+  return jwt.sign(
+    {
+      ...payload,
+      sub: payload.userId,
+    },
+    env.jwtSecret,
+    {
+      algorithm: 'HS256',
+      expiresIn: ttlSeconds,
+      issuer: env.jwtIssuer,
+      audience: env.jwtAudience,
+    }
+  );
 }
 
-export function verifySessionToken(token: string): SessionPayload | null {
+/** Verifies and decodes an HS256 JWT token cleanly without network calls. */
+export function verifyJwtToken(token: string): JwtClaims | null {
   try {
-    if (!token.startsWith('bwz.')) return null;
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const [, encoded, sig] = parts;
-    const expectedSig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
-    if (sig.length !== expectedSig.length) return null;
-    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) return null;
-    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
-    if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) return null;
-    return payload;
+    const decoded = jwt.verify(token, env.jwtSecret, {
+      algorithms: ['HS256'],
+      issuer: env.jwtIssuer,
+      audience: env.jwtAudience,
+    }) as jwt.JwtPayload & JwtClaims;
+    const userId = decoded.userId || decoded.sub;
+    if (!userId || !decoded.companyId) return null;
+    return {
+      ...decoded,
+      userId,
+      sub: userId,
+    };
   } catch {
     return null;
   }
+}
+
+export async function getCachedRoleInfo(
+  code: string
+): Promise<{ code: string; name: string; description: string; permissions: string[] }> {
+  return warmCache.getOrSet(CacheKeys.role(code), ROLE_CACHE_TTL_MS, async () => {
+    const roleDoc = normalizeDoc<any>(await RoleModel.findOne({ code }).lean());
+    if (!roleDoc) {
+      return { code, name: code, description: '', permissions: [] };
+    }
+    return {
+      code: roleDoc.code,
+      name: roleDoc.name,
+      description: roleDoc.description || '',
+      permissions: parseRolePermissions(roleDoc.permissionsJson),
+    };
+  });
+}
+
+export async function loadAuthContext(userId: string, companyId: string): Promise<AuthUserContext | null> {
+  return warmCache.getOrSet(CacheKeys.authContext(userId, companyId), AUTH_CTX_CACHE_TTL_MS, async () => {
+    const [userRaw, memRaw, companyRaw] = await Promise.all([
+      UserModel.findById(userId).select('uid email fullName isActive').lean(),
+      CompanyMembershipModel.findOne({ userId, companyId }).select('roleCode status').lean(),
+      CompanyModel.findById(companyId).select('name isDemo').lean(),
+    ]);
+
+    const userRow = normalizeDoc<any>(userRaw);
+    const membership = normalizeDoc<any>(memRaw);
+    const company = normalizeDoc<any>(companyRaw);
+
+    if (!userRow || !userRow.isActive || !membership || membership.status !== 'active' || !company) {
+      return null;
+    }
+
+    const roleInfo = await getCachedRoleInfo(membership.roleCode);
+    return {
+      userId: userRow.id,
+      uid: userRow.uid,
+      email: userRow.email,
+      fullName: userRow.fullName,
+      companyId: company.id,
+      companyName: company.name,
+      roleCode: membership.roleCode,
+      permissions: roleInfo.permissions,
+      isDemo: Boolean(company.isDemo),
+    };
+  });
 }
 
 export function parseCookie(req: Request, name: string): string | null {
@@ -99,12 +163,12 @@ export function parseCookie(req: Request, name: string): string | null {
 }
 
 function isSecureContext(req?: Request): boolean {
-  if (!req) return process.env.NODE_ENV === 'production';
-  return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production');
+  if (!req) return env.isProduction;
+  return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https' || env.isProduction);
 }
 
 export function setSessionCookie(res: Response, token: string, rememberMe = true, req?: Request) {
-  const maxAge = rememberMe ? 60 * 60 * 24 * 7 : 60 * 60 * 8;
+  const maxAge = rememberMe ? env.jwtExpiresInSeconds : 60 * 60 * 8;
   const secure = isSecureContext(req);
   const parts = [
     `boqwiz_session=${encodeURIComponent(token)}`,
@@ -168,48 +232,31 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       return res.status(403).json({ error: 'Cross-site request rejected' });
     }
 
-    // 1. Check signed BOQ WIZ session token
-    if (bearerToken.startsWith('bwz.')) {
-      const session = verifySessionToken(bearerToken);
-      if (!session) {
-        return res.status(401).json({ error: 'Session expired or invalid' });
-      }
-      const userDoc = await UserModel.findById(session.userId).lean();
-      const userRow = normalizeDoc<any>(userDoc);
-      if (!userRow || !userRow.isActive) {
-        return res.status(401).json({ error: 'User account is inactive or missing' });
-      }
-      const requestedCompanyId = (req.headers['x-company-id'] as string) || session.companyId;
-      const membership = normalizeDoc<any>(
-        await CompanyMembershipModel.findOne({
-          userId: userRow.id,
-          companyId: requestedCompanyId,
-        }).lean()
-      );
-      const company = membership
-        ? normalizeDoc<any>(await CompanyModel.findById(membership.companyId).lean())
-        : null;
-
-      if (!membership || membership.status !== 'active' || !company) {
+    // 1. Standard HS256 JWT verification + warm-cached workspace context
+    const jwtClaims = verifyJwtToken(bearerToken);
+    if (jwtClaims) {
+      const requestedCompanyId = (req.headers['x-company-id'] as string) || jwtClaims.companyId;
+      const authCtx = await loadAuthContext(jwtClaims.userId, requestedCompanyId);
+      if (!authCtx) {
         return res.status(403).json({ error: 'Access denied for this company workspace' });
       }
-
-      const roleDoc = normalizeDoc<any>(await RoleModel.findOne({ code: membership.roleCode }).lean());
-      req.authUser = {
-        userId: userRow.id,
-        uid: userRow.uid,
-        email: userRow.email,
-        fullName: userRow.fullName,
-        companyId: company.id,
-        companyName: company.name,
-        roleCode: membership.roleCode,
-        permissions: parseRolePermissions(roleDoc?.permissionsJson),
-        isDemo: Boolean(company.isDemo),
-      };
+      req.authUser = authCtx;
       return next();
     }
 
-    // 2. Verify Firebase ID token
+    // Reject expired/invalid self-signed JWTs quickly before hitting Firebase
+    if (bearerToken.split('.').length === 3 && bearerToken.startsWith('eyJ')) {
+      try {
+        const unverified = jwt.decode(bearerToken) as jwt.JwtPayload | null;
+        if (unverified?.iss === env.jwtIssuer) {
+          return res.status(401).json({ error: 'JWT token expired or invalid' });
+        }
+      } catch {
+        // Fall through to Firebase verifier if not a BOQ WIZ JWT
+      }
+    }
+
+    // 2. Fallback: Verify Firebase ID token
     const decoded = await adminAuth.verifyIdToken(bearerToken);
     const email = decoded.email || `${decoded.uid}@firebase.user`;
     const fullName = decoded.name || email.split('@')[0];
@@ -233,38 +280,18 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       },
       { upsert: true, new: true }
     ).lean();
+
     const upsertedUser = normalizeDoc<any>(upsertedDoc)!;
 
-    const memRows = normalizeDocs<any>(await CompanyMembershipModel.find({ userId: upsertedUser.id }).lean());
-    const compIds = memRows.map((m) => m.companyId);
-    const comps = normalizeDocs<any>(await CompanyModel.find({ _id: { $in: compIds } }).lean());
-    const compMap = new Map(comps.map((c) => [c.id, c]));
+    const memDocs = normalizeDoc<any>(
+      await CompanyMembershipModel.findOne({ userId: upsertedUser.id, status: 'active' }).lean()
+    );
 
-    const memberships = memRows
-      .map((m) => {
-        const comp = compMap.get(m.companyId);
-        if (!comp) return null;
-        return {
-          companyId: m.companyId,
-          roleCode: m.roleCode,
-          status: m.status,
-          companyName: comp.name,
-          isDemo: Boolean(comp.isDemo),
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
-    let activeMembership = memberships[0];
-    const requestedCompanyId = req.headers['x-company-id'] as string;
-    if (requestedCompanyId) {
-      const matched = memberships.find((m) => m.companyId === requestedCompanyId);
-      if (matched) activeMembership = matched;
-    }
-
-    if (!activeMembership) {
+    let companyId = memDocs?.companyId;
+    if (!companyId) {
       const demoCompany = normalizeDoc<any>(await CompanyModel.findOne({ isDemo: true }).lean());
       if (!demoCompany) {
-        return res.status(403).json({ error: 'No active company membership found' });
+        return res.status(403).json({ error: 'No active company workspace found for user' });
       }
       await CompanyMembershipModel.updateOne(
         { companyId: demoCompany.id, userId: upsertedUser.id },
@@ -280,27 +307,15 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
         },
         { upsert: true }
       );
-      activeMembership = {
-        companyId: demoCompany.id,
-        roleCode: 'owner',
-        status: 'active',
-        companyName: demoCompany.name,
-        isDemo: Boolean(demoCompany.isDemo),
-      };
+      companyId = demoCompany.id;
+      warmCache.invalidate(CacheKeys.authContext(upsertedUser.id, companyId));
     }
 
-    const roleDoc = normalizeDoc<any>(await RoleModel.findOne({ code: activeMembership.roleCode }).lean());
-    req.authUser = {
-      userId: upsertedUser.id,
-      uid: upsertedUser.uid,
-      email: upsertedUser.email,
-      fullName: upsertedUser.fullName,
-      companyId: activeMembership.companyId,
-      companyName: activeMembership.companyName,
-      roleCode: activeMembership.roleCode,
-      permissions: parseRolePermissions(roleDoc?.permissionsJson),
-      isDemo: activeMembership.isDemo,
-    };
+    const authCtx = await loadAuthContext(upsertedUser.id, companyId);
+    if (!authCtx) {
+      return res.status(403).json({ error: 'Access denied for this company workspace' });
+    }
+    req.authUser = authCtx;
     return next();
   } catch (err) {
     console.error('Authentication check failed:', err);
@@ -314,7 +329,9 @@ export const requirePermission = (permission: string) => {
       return res.status(401).json({ error: 'Authentication required' });
     }
     if (!hasPermission(req.authUser.permissions, permission)) {
-      return res.status(403).json({ error: `Insufficient permissions (${permission} required)` });
+      return res.status(403).json({
+        error: `Access denied: role "${req.authUser.roleCode}" lacks permission "${permission}"`,
+      });
     }
     return next();
   };

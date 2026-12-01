@@ -1103,6 +1103,21 @@ const systemDefaultSchema = buildSchema(
   'system_defaults'
 );
 
+// Compound indexes for fast tenant-scoped queries & sort elimination on MongoDB Atlas
+projectSchema.index({ companyId: 1, createdAt: -1 });
+boqHeaderSchema.index({ companyId: 1, updatedAt: -1 });
+boqItemSchema.index({ companyId: 1, boqVersionId: 1, sortOrder: 1, slNumber: 1 });
+quotationSchema.index({ companyId: 1, createdAt: -1 });
+quotationItemSchema.index({ companyId: 1, quotationId: 1, sortOrder: 1 });
+expenseSchema.index({ companyId: 1, expenseDate: -1, createdAt: -1 });
+invoiceSchema.index({ companyId: 1, invoiceDate: -1 });
+paymentSchema.index({ companyId: 1, paymentDate: -1 });
+journalEntrySchema.index({ companyId: 1, entryDate: -1, createdAt: -1 });
+journalEntryLineSchema.index({ companyId: 1, journalEntryId: 1 });
+activityHistorySchema.index({ companyId: 1, createdAt: -1 });
+auditLogSchema.index({ companyId: 1, createdAt: -1 });
+notificationSchema.index({ companyId: 1, createdAt: -1 });
+
 export const SystemDefaultModel = mongoose.models.SystemDefault || mongoose.model('SystemDefault', systemDefaultSchema);
 export const CompanyModel = mongoose.models.Company || mongoose.model('Company', companySchema);
 export const CompanySettingsModel = mongoose.models.CompanySettings || mongoose.model('CompanySettings', companySettingsSchema);

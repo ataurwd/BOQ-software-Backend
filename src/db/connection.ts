@@ -1,43 +1,76 @@
-import 'dotenv/config';
 import mongoose, { ClientSession } from 'mongoose';
+import { env } from '../config/env.ts';
 
-let connectionPromise: Promise<boolean> | null = null;
+interface GlobalMongoCache {
+  connectedPromise: Promise<boolean> | null;
+  listenersAttached: boolean;
+}
+
+const globalForMongo = globalThis as typeof globalThis & {
+  __boqWizMongoCache?: GlobalMongoCache;
+};
+
+const mongoCache: GlobalMongoCache =
+  globalForMongo.__boqWizMongoCache ||
+  (globalForMongo.__boqWizMongoCache = {
+    connectedPromise: null,
+    listenersAttached: false,
+  });
 
 export function isMongoConnected(): boolean {
   return mongoose.connection.readyState === 1;
 }
 
+/**
+ * Connects Mongoose using a global cached promise and tuned pool limits
+ * so warm serverless invocations reuse existing connections with zero handshake overhead.
+ */
 export async function connectMongoDB(): Promise<boolean> {
   if (isMongoConnected()) return true;
-  if (connectionPromise) return connectionPromise;
+  if (mongoCache.connectedPromise) return mongoCache.connectedPromise;
 
-  const uri = process.env.MONGODB_URI?.trim();
-  if (!uri) {
+  if (!env.mongodbUri) {
     console.warn(
-      '[BOQ WIZ] MONGODB_URI is not set in backend/.env. Server started without a database connection — set MONGODB_URI to connect MongoDB.'
+      '[BOQ WIZ] MONGODB_URI is not set. Set MONGODB_URI in backend/.env or Vercel environment variables.'
     );
     return false;
   }
 
-  connectionPromise = (async () => {
+  if (!mongoCache.listenersAttached) {
+    mongoCache.listenersAttached = true;
+    mongoose.connection.on('disconnected', () => {
+      mongoCache.connectedPromise = null;
+    });
+    mongoose.connection.on('error', () => {
+      mongoCache.connectedPromise = null;
+    });
+  }
+
+  mongoCache.connectedPromise = (async () => {
     try {
-      await mongoose.connect(uri, {
-        serverSelectionTimeoutMS: 10000,
+      await mongoose.connect(env.mongodbUri, {
+        maxPoolSize: 10,
+        minPoolSize: 1,
+        serverSelectionTimeoutMS: 5000,
+        connectTimeoutMS: 5000,
+        socketTimeoutMS: 30000,
+        family: 4,
+        autoIndex: !env.isProduction,
       });
       console.log(`[BOQ WIZ] MongoDB connected (${mongoose.connection.name || 'default'})`);
       return true;
     } catch (error) {
       console.error('[BOQ WIZ] MongoDB connection failed:', error);
-      connectionPromise = null;
+      mongoCache.connectedPromise = null;
       return false;
     }
   })();
 
-  return connectionPromise;
+  return mongoCache.connectedPromise;
 }
 
 export async function disconnectMongoDB(): Promise<void> {
-  connectionPromise = null;
+  mongoCache.connectedPromise = null;
   if (mongoose.connection.readyState !== 0) {
     await mongoose.disconnect();
   }
