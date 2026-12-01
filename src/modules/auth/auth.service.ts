@@ -393,6 +393,7 @@ export async function resolveSessionFromRequest(req: Request) {
 
   return {
     authenticated: true,
+    token,
     user: {
       id: userRow.id,
       email: userRow.email,
