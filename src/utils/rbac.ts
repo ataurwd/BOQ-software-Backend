@@ -31,6 +31,15 @@ export function parseRolePermissions(raw: unknown): string[] {
   return [];
 }
 
-export function hasPermission(permissions: readonly string[] | undefined, permission: string): boolean {
+export function isAdminRole(roleCode?: string | null): boolean {
+  return roleCode === 'super_admin' || roleCode === 'owner' || roleCode === 'md';
+}
+
+export function hasPermission(
+  permissions: readonly string[] | undefined,
+  permission: string,
+  roleCode?: string | null
+): boolean {
+  if (isAdminRole(roleCode)) return true;
   return Array.isArray(permissions) && permissions.includes(permission);
 }

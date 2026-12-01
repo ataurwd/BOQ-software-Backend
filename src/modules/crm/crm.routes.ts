@@ -4,9 +4,20 @@ import {
   SupplierModel,
   ContractorModel,
   ExpenseModel,
+  ProjectModel,
+  BoqHeaderModel,
+  QuotationModel,
+  InvoiceModel,
+  PaymentModel,
+  CreditNoteModel,
+  PurchaseOrderModel,
+  MaterialRateModel,
+  AuditLogModel,
   createDoc,
+  normalizeDoc,
   normalizeDocs,
 } from '../../db/models.ts';
+import { runInTransaction, sessionOpt } from '../../db/connection.ts';
 import { AuthRequest, requireAuth, requirePermission } from '../../middleware/auth.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
 import { isExpensePosted } from '../accounting/accounting.helpers.ts';
@@ -151,5 +162,119 @@ crmRouter.post(
       openingBalance: String(Number(req.body.openingBalance || 0)),
     });
     res.status(201).json(created);
+  })
+);
+
+crmRouter.delete(
+  '/clients/:id',
+  requirePermission('projects.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const cli = normalizeDoc<any>(
+      await ClientModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!cli) throw new HttpError(404, 'Client not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        ProjectModel.updateMany({ clientId: cli.id, companyId: u.companyId }, { $set: { clientId: null } }, opt),
+        BoqHeaderModel.updateMany({ clientId: cli.id, companyId: u.companyId }, { $set: { clientId: null } }, opt),
+        QuotationModel.updateMany({ clientId: cli.id, companyId: u.companyId }, { $set: { clientId: null } }, opt),
+        InvoiceModel.updateMany({ clientId: cli.id, companyId: u.companyId }, { $set: { clientId: null } }, opt),
+        PaymentModel.updateMany({ clientId: cli.id, companyId: u.companyId }, { $set: { clientId: null } }, opt),
+        CreditNoteModel.updateMany({ clientId: cli.id, companyId: u.companyId }, { $set: { clientId: null } }, opt),
+        ClientModel.deleteOne({ _id: cli.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'CLIENT_DELETED',
+            entityType: 'client',
+            entityId: cli.id,
+            newValueJson: { code: cli.code, name: cli.name },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: cli.id });
+  })
+);
+
+crmRouter.delete(
+  '/suppliers/:id',
+  requirePermission('materials.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const sup = normalizeDoc<any>(
+      await SupplierModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!sup) throw new HttpError(404, 'Supplier not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        MaterialRateModel.updateMany({ supplierId: sup.id, companyId: u.companyId }, { $set: { supplierId: null } }, opt),
+        PurchaseOrderModel.updateMany({ supplierId: sup.id, companyId: u.companyId }, { $set: { supplierId: null } }, opt),
+        ExpenseModel.updateMany({ supplierId: sup.id, companyId: u.companyId }, { $set: { supplierId: null } }, opt),
+        PaymentModel.updateMany({ supplierId: sup.id, companyId: u.companyId }, { $set: { supplierId: null } }, opt),
+        SupplierModel.deleteOne({ _id: sup.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'SUPPLIER_DELETED',
+            entityType: 'supplier',
+            entityId: sup.id,
+            newValueJson: { code: sup.code, name: sup.name },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: sup.id });
+  })
+);
+
+crmRouter.delete(
+  '/contractors/:id',
+  requirePermission('projects.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const con = normalizeDoc<any>(
+      await ContractorModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!con) throw new HttpError(404, 'Contractor not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        ExpenseModel.updateMany({ contractorId: con.id, companyId: u.companyId }, { $set: { contractorId: null } }, opt),
+        PaymentModel.updateMany({ contractorId: con.id, companyId: u.companyId }, { $set: { contractorId: null } }, opt),
+        ContractorModel.deleteOne({ _id: con.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'CONTRACTOR_DELETED',
+            entityType: 'contractor',
+            entityId: con.id,
+            newValueJson: { code: con.code, name: con.name },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: con.id });
   })
 );

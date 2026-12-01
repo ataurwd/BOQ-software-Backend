@@ -14,6 +14,8 @@ import {
   PaymentModel,
   OverheadAllocationModel,
   ActivityHistoryModel,
+  AuditLogModel,
+  NotificationModel,
   CreditNoteModel,
   RecentItemModel,
   createDoc,
@@ -581,5 +583,135 @@ projectsRouter.post(
       ).lean()
     );
     res.json(row);
+  })
+);
+
+// Delete Project (with cleanup/unlinking of child entities)
+projectsRouter.delete(
+  '/projects/:id',
+  requirePermission('projects.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const proj = normalizeDoc<any>(
+      await ProjectModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!proj) throw new HttpError(404, 'Project not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        ProjectRoomModel.deleteMany({ projectId: proj.id, companyId: u.companyId }, opt),
+        ProjectDocumentModel.deleteMany({ projectId: proj.id, companyId: u.companyId }, opt),
+        VariationOrderModel.deleteMany({ projectId: proj.id, companyId: u.companyId }, opt),
+        OverheadAllocationModel.deleteMany({ projectId: proj.id, companyId: u.companyId }, opt),
+        RecentItemModel.deleteMany({ entityType: 'PROJECT', entityId: proj.id, companyId: u.companyId }, opt),
+        NotificationModel.deleteMany({ projectId: proj.id, companyId: u.companyId }, opt),
+        BoqHeaderModel.updateMany({ projectId: proj.id, companyId: u.companyId }, { $set: { projectId: null } }, opt),
+        QuotationModel.updateMany({ projectId: proj.id, companyId: u.companyId }, { $set: { projectId: null } }, opt),
+        ExpenseModel.updateMany({ projectId: proj.id, companyId: u.companyId }, { $set: { projectId: null } }, opt),
+        PurchaseOrderModel.updateMany({ projectId: proj.id, companyId: u.companyId }, { $set: { projectId: null } }, opt),
+        InvoiceModel.updateMany({ projectId: proj.id, companyId: u.companyId }, { $set: { projectId: null } }, opt),
+        PaymentModel.updateMany({ projectId: proj.id, companyId: u.companyId }, { $set: { projectId: null } }, opt),
+        CreditNoteModel.updateMany({ projectId: proj.id, companyId: u.companyId }, { $set: { projectId: null } }, opt),
+        ProjectModel.deleteOne({ _id: proj.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'PROJECT_DELETED',
+            entityType: 'project',
+            entityId: proj.id,
+            newValueJson: { projectCode: proj.projectCode, name: proj.name },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: proj.id });
+  })
+);
+
+// Delete Project Room
+projectsRouter.delete(
+  '/projects/:projectId/rooms/:roomId',
+  requirePermission('projects.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const del = await ProjectRoomModel.deleteOne({
+      _id: req.params.roomId,
+      projectId: req.params.projectId,
+      companyId: u.companyId,
+    });
+    if (!del.deletedCount) throw new HttpError(404, 'Room not found');
+    res.json({ ok: true, id: req.params.roomId });
+  })
+);
+
+projectsRouter.delete(
+  '/rooms/:roomId',
+  requirePermission('projects.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const del = await ProjectRoomModel.deleteOne({ _id: req.params.roomId, companyId: u.companyId });
+    if (!del.deletedCount) throw new HttpError(404, 'Room not found');
+    res.json({ ok: true, id: req.params.roomId });
+  })
+);
+
+// Delete Variation Order (reversing approved contract delta if linked to a project)
+projectsRouter.delete(
+  '/variations/:id',
+  requirePermission('boq.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const vo = normalizeDoc<any>(
+      await VariationOrderModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!vo) throw new HttpError(404, 'Variation order not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      if (vo.status === 'Approved' && vo.projectId) {
+        const proj = normalizeDoc<any>(await ProjectModel.findById(vo.projectId).lean());
+        if (proj) {
+          const sign = vo.variationType === 'Deduction' ? -1 : 1;
+          const nextContract = Math.max(0, Number(proj.approvedContractValue || 0) - sign * Number(vo.additionalSelling || 0));
+          const nextBudget = Math.max(0, Number(proj.estimatedBudget || 0) - sign * Number(vo.additionalCost || 0));
+          await ProjectModel.updateOne(
+            { _id: proj.id },
+            { $set: { approvedContractValue: nextContract.toFixed(4), estimatedBudget: nextBudget.toFixed(4) } },
+            opt
+          );
+        }
+      }
+      await VariationOrderModel.deleteOne({ _id: vo.id, companyId: u.companyId }, opt);
+    });
+
+    res.json({ ok: true, id: vo.id });
+  })
+);
+
+// Delete Project Document
+projectsRouter.delete(
+  '/documents/:id',
+  requirePermission('projects.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const del = await ProjectDocumentModel.deleteOne({ _id: req.params.id, companyId: u.companyId });
+    if (!del.deletedCount) throw new HttpError(404, 'Document not found');
+    res.json({ ok: true, id: req.params.id });
+  })
+);
+
+// Delete Recent Item
+projectsRouter.delete(
+  '/recents/:id',
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    await RecentItemModel.deleteOne({ _id: req.params.id, companyId: u.companyId, userId: u.userId });
+    res.json({ ok: true, id: req.params.id });
   })
 );

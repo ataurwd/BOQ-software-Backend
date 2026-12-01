@@ -1309,3 +1309,37 @@ boqRouter.get(
     });
   })
 );
+
+// Delete reusable BOQ template
+boqRouter.delete(
+  '/boq-templates/:id',
+  requirePermission('boq.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const tpl = normalizeDoc<any>(
+      await BoqTemplateModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!tpl) throw new HttpError(404, 'BOQ template not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await BoqTemplateItemModel.deleteMany({ templateId: tpl.id, companyId: u.companyId }, opt);
+      await BoqTemplateModel.deleteOne({ _id: tpl.id, companyId: u.companyId }, opt);
+      await createDoc(
+        AuditLogModel,
+        {
+          companyId: u.companyId,
+          userId: u.userId,
+          userEmail: u.email,
+          action: 'BOQ_TEMPLATE_DELETED',
+          entityType: 'boq_template',
+          entityId: tpl.id,
+          newValueJson: { code: tpl.code, name: tpl.name },
+        },
+        session
+      );
+    });
+
+    res.json({ ok: true, id: tpl.id });
+  })
+);

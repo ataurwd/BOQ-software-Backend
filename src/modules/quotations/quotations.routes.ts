@@ -3,6 +3,7 @@ import { Decimal } from 'decimal.js';
 import {
   QuotationModel,
   QuotationItemModel,
+  QuotationVersionModel,
   ProjectModel,
   ClientModel,
   BoqItemModel,
@@ -44,17 +45,16 @@ quotationsRouter.get(
     const projMap = new Map(normalizeDocs<any>(projRaw).map((p) => [p.id, p]));
     const cliMap = new Map(normalizeDocs<any>(cliRaw).map((c) => [c.id, c]));
     const allItems = normalizeDocs<any>(itemRaw);
-    const canExposeCost = hasPermission(u.permissions, 'quotations.expose_cost');
+    const canExposeCost = hasPermission(u.permissions, 'quotations.expose_cost', u.roleCode);
 
     const enriched = normalizeDocs<any>(qtnRaw)
       .map((q) => {
-        const proj = projMap.get(q.projectId);
-        if (!proj) return null;
+        const proj = q.projectId ? projMap.get(q.projectId) : null;
         const cli = q.clientId ? cliMap.get(q.clientId) : null;
         return {
           id: q.id,
-          projectId: q.projectId,
-          projectName: proj.name,
+          projectId: q.projectId || null,
+          projectName: proj?.name || cli?.name || 'Standalone Quotation',
           clientId: q.clientId,
           clientName: cli?.name ?? null,
           clientAddress: cli?.address ?? null,
@@ -154,7 +154,7 @@ quotationsRouter.post(
     const today = new Date().toISOString().slice(0, 10);
     const validUntil = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 
-    const canExpose = hasPermission(u.permissions, 'quotations.expose_cost') && Boolean(exposeInternalCost);
+    const canExpose = hasPermission(u.permissions, 'quotations.expose_cost', u.roleCode) && Boolean(exposeInternalCost);
     const gtNum = grandTotal.toDecimalPlaces(2).toNumber();
 
     const created = await runInTransaction(async (session) => {
@@ -410,5 +410,41 @@ quotationsRouter.post(
     });
 
     res.status(201).json(revised);
+  })
+);
+
+quotationsRouter.delete(
+  '/quotations/:id',
+  requirePermission('quotations.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const qtn = normalizeDoc<any>(
+      await QuotationModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!qtn) throw new HttpError(404, 'Quotation not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        QuotationItemModel.deleteMany({ quotationId: qtn.id, companyId: u.companyId }, opt),
+        QuotationVersionModel.deleteMany({ quotationId: qtn.id, companyId: u.companyId }, opt),
+        QuotationModel.deleteOne({ _id: qtn.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'QUOTATION_DELETED',
+            entityType: 'quotation',
+            entityId: qtn.id,
+            newValueJson: { quotationNumber: qtn.quotationNumber, grandTotal: qtn.grandTotal },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: qtn.id });
   })
 );

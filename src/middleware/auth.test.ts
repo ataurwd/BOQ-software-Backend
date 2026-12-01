@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import jwt from 'jsonwebtoken';
 import { signJwtToken, verifyJwtToken, hashPassword, verifyPassword } from './auth.ts';
 import { warmCache } from '../lib/cache.ts';
+import { hasPermission, isAdminRole } from '../utils/rbac.ts';
 
 test('signJwtToken issues standard verifiable HS256 JWT with expected claims', () => {
   const token = signJwtToken({
@@ -76,4 +77,18 @@ test('warmCache deduplicates concurrent loads and invalidates prefixes cleanly',
 
   warmCache.invalidatePrefix('authctx:u1:');
   assert.equal(warmCache.get('authctx:u1:c1'), undefined);
+});
+
+test('isAdminRole and hasPermission grant full delete/admin override to admin roles', () => {
+  assert.equal(isAdminRole('super_admin'), true);
+  assert.equal(isAdminRole('owner'), true);
+  assert.equal(isAdminRole('md'), true);
+  assert.equal(isAdminRole('estimator'), false);
+  assert.equal(isAdminRole(undefined), false);
+
+  assert.equal(hasPermission([], 'settings.manage', 'md'), true);
+  assert.equal(hasPermission([], 'projects.edit', 'owner'), true);
+  assert.equal(hasPermission([], 'users.manage', 'super_admin'), true);
+  assert.equal(hasPermission(['boq.view'], 'projects.edit', 'estimator'), false);
+  assert.equal(hasPermission(['boq.view'], 'boq.view', 'estimator'), true);
 });

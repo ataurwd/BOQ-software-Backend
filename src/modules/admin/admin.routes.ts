@@ -300,3 +300,66 @@ adminRouter.post(
     res.status(201).json(created);
   })
 );
+
+adminRouter.delete(
+  '/users/:membershipId',
+  requirePermission('users.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const target = normalizeDoc<any>(
+      await CompanyMembershipModel.findOne({ _id: req.params.membershipId, companyId: u.companyId }).lean()
+    );
+    if (!target) throw new HttpError(404, 'Team member not found');
+    if (target.userId === u.userId) {
+      throw new HttpError(400, 'You cannot delete your own active account membership.');
+    }
+
+    await CompanyMembershipModel.deleteOne({ _id: target.id, companyId: u.companyId });
+    warmCache.invalidatePrefix('authctx:');
+    warmCache.invalidate(CacheKeys.demoMeta());
+
+    await createDoc(AuditLogModel, {
+      companyId: u.companyId,
+      userId: u.userId,
+      userEmail: u.email,
+      action: 'USER_MEMBERSHIP_DELETED',
+      entityType: 'company_membership',
+      entityId: target.id,
+      newValueJson: { removedUserId: target.userId, roleCode: target.roleCode },
+    });
+
+    res.json({ ok: true, id: target.id });
+  })
+);
+
+adminRouter.delete(
+  '/expense-categories/:id',
+  requirePermission('settings.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const del = await ExpenseCategoryModel.deleteOne({ _id: req.params.id, companyId: u.companyId });
+    if (!del.deletedCount) throw new HttpError(404, 'Expense category not found');
+    warmCache.invalidate(CacheKeys.expenseCategories(u.companyId));
+    res.json({ ok: true, id: req.params.id });
+  })
+);
+
+adminRouter.delete(
+  '/notifications/:id',
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    await NotificationModel.deleteOne({ _id: req.params.id, companyId: u.companyId });
+    res.json({ ok: true, id: req.params.id });
+  })
+);
+
+adminRouter.delete(
+  '/reports/:id',
+  requirePermission('reports.client'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const del = await ReportModel.deleteOne({ _id: req.params.id, companyId: u.companyId });
+    if (!del.deletedCount) throw new HttpError(404, 'Report not found');
+    res.json({ ok: true, id: req.params.id });
+  })
+);

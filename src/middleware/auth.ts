@@ -328,7 +328,7 @@ export const requirePermission = (permission: string) => {
     if (!req.authUser) {
       return res.status(401).json({ error: 'Authentication required' });
     }
-    if (!hasPermission(req.authUser.permissions, permission)) {
+    if (!hasPermission(req.authUser.permissions, permission, req.authUser.roleCode)) {
       return res.status(403).json({
         error: `Access denied: role "${req.authUser.roleCode}" lacks permission "${permission}"`,
       });

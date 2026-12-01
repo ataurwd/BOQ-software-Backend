@@ -7,12 +7,13 @@ import {
   SupplierModel,
   MaterialRecipeModel,
   MaterialRecipeItemModel,
+  AuditLogModel,
   createDoc,
   insertManyDocs,
   normalizeDoc,
   normalizeDocs,
 } from '../../db/models.ts';
-import { runInTransaction } from '../../db/connection.ts';
+import { runInTransaction, sessionOpt } from '../../db/connection.ts';
 import { CacheKeys, warmCache } from '../../lib/cache.ts';
 import { AuthRequest, requireAuth, requirePermission } from '../../middleware/auth.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
@@ -245,5 +246,78 @@ materialsRouter.post(
       return recipe;
     });
     res.status(201).json(created);
+  })
+);
+
+materialsRouter.delete(
+  '/categories/:id',
+  requirePermission('materials.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const cat = normalizeDoc<any>(
+      await MaterialCategoryModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!cat) throw new HttpError(404, 'Work category not found');
+    await MaterialCategoryModel.deleteOne({ _id: cat.id, companyId: u.companyId });
+    warmCache.invalidate(CacheKeys.categories(u.companyId));
+    res.json({ ok: true, id: cat.id });
+  })
+);
+
+materialsRouter.delete(
+  '/materials/:id',
+  requirePermission('materials.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const mat = normalizeDoc<any>(
+      await MaterialModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!mat) throw new HttpError(404, 'Material not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        MaterialRateModel.deleteMany({ materialId: mat.id, companyId: u.companyId }, opt),
+        RateHistoryModel.deleteMany({ materialId: mat.id, companyId: u.companyId }, opt),
+        MaterialModel.deleteOne({ _id: mat.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'MATERIAL_DELETED',
+            entityType: 'material',
+            entityId: mat.id,
+            newValueJson: { code: mat.code, name: mat.name },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: mat.id });
+  })
+);
+
+materialsRouter.delete(
+  '/material-recipes/:id',
+  requirePermission('materials.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const recipe = normalizeDoc<any>(
+      await MaterialRecipeModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!recipe) throw new HttpError(404, 'Material recipe not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        MaterialRecipeItemModel.deleteMany({ recipeId: recipe.id, companyId: u.companyId }, opt),
+        MaterialRecipeModel.deleteOne({ _id: recipe.id, companyId: u.companyId }, opt),
+      ]);
+    });
+
+    res.json({ ok: true, id: recipe.id });
   })
 );

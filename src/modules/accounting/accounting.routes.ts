@@ -215,7 +215,7 @@ accountingRouter.get(
     }
     const projectStatusBreakdown = Array.from(statusMap.entries()).map(([name, count]) => ({ name, count }));
 
-    const canSeeFinancials = hasPermission(u.permissions, 'dashboard.financial');
+    const canSeeFinancials = hasPermission(u.permissions, 'dashboard.financial', u.roleCode);
 
     res.json({
       canSeeFinancials,
@@ -265,30 +265,27 @@ accountingRouter.get(
     const projMap = new Map(normalizeDocs<any>(projRaw).map((p) => [p.id, p]));
     const cliMap = new Map(normalizeDocs<any>(cliRaw).map((c) => [c.id, c]));
 
-    const rows = normalizeDocs<any>(invRaw)
-      .map((i) => {
-        const proj = projMap.get(i.projectId);
-        if (!proj) return null;
-        return {
-          id: i.id,
-          projectId: i.projectId,
-          projectName: proj.name,
-          clientId: i.clientId,
-          clientName: i.clientId ? cliMap.get(i.clientId)?.name ?? null : null,
-          invoiceNumber: i.invoiceNumber,
-          invoiceType: i.invoiceType,
-          invoiceDate: i.invoiceDate,
-          dueDate: i.dueDate,
-          subtotal: i.subtotal,
-          taxAmount: i.taxAmount,
-          retentionAmount: i.retentionAmount,
-          totalAmount: i.totalAmount,
-          paidAmount: i.paidAmount,
-          status: i.status,
-          notes: i.notes,
-        };
-      })
-      .filter(Boolean);
+    const rows = normalizeDocs<any>(invRaw).map((i) => {
+      const proj = i.projectId ? projMap.get(i.projectId) : null;
+      return {
+        id: i.id,
+        projectId: i.projectId,
+        projectName: proj?.name || (i.projectId ? 'Archived Project' : 'Unlinked Project'),
+        clientId: i.clientId,
+        clientName: i.clientId ? cliMap.get(i.clientId)?.name ?? null : null,
+        invoiceNumber: i.invoiceNumber,
+        invoiceType: i.invoiceType,
+        invoiceDate: i.invoiceDate,
+        dueDate: i.dueDate,
+        subtotal: i.subtotal,
+        taxAmount: i.taxAmount,
+        retentionAmount: i.retentionAmount,
+        totalAmount: i.totalAmount,
+        paidAmount: i.paidAmount,
+        status: i.status,
+        notes: i.notes,
+      };
+    });
 
     res.json(rows);
   })
@@ -1447,5 +1444,321 @@ accountingRouter.get(
         totalClosingCash,
       },
     });
+  })
+);
+
+// Delete Invoice
+accountingRouter.delete(
+  '/invoices/:id',
+  requirePermission('invoices.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const inv = normalizeDoc<any>(
+      await InvoiceModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!inv) throw new HttpError(404, 'Invoice not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      const jes = normalizeDocs<any>(
+        await JournalEntryModel.find(
+          { companyId: u.companyId, referenceType: 'Invoice', referenceId: inv.id },
+          null,
+          opt
+        ).lean()
+      );
+      const jeIds = jes.map((j) => j.id);
+
+      await Promise.all([
+        jeIds.length > 0
+          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: { $in: jeIds } }, opt)
+          : Promise.resolve(),
+        jeIds.length > 0
+          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: { $in: jeIds } }, opt)
+          : Promise.resolve(),
+        PaymentAllocationModel.deleteMany({ companyId: u.companyId, invoiceId: inv.id }, opt),
+        CreditNoteModel.updateMany({ companyId: u.companyId, invoiceId: inv.id }, { $set: { invoiceId: null } }, opt),
+        InvoiceItemModel.deleteMany({ companyId: u.companyId, invoiceId: inv.id }, opt),
+        InvoiceModel.deleteOne({ _id: inv.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'INVOICE_DELETED',
+            entityType: 'invoice',
+            entityId: inv.id,
+            newValueJson: { invoiceNumber: inv.invoiceNumber, totalAmount: inv.totalAmount },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: inv.id });
+  })
+);
+
+// Delete Credit Note
+accountingRouter.delete(
+  '/credit-notes/:id',
+  requirePermission('invoices.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const cn = normalizeDoc<any>(
+      await CreditNoteModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!cn) throw new HttpError(404, 'Credit note not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      const jes = normalizeDocs<any>(
+        await JournalEntryModel.find(
+          { companyId: u.companyId, referenceType: 'CreditNote', referenceId: cn.id },
+          null,
+          opt
+        ).lean()
+      );
+      const jeIds = jes.map((j) => j.id);
+
+      await Promise.all([
+        jeIds.length > 0
+          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: { $in: jeIds } }, opt)
+          : Promise.resolve(),
+        jeIds.length > 0
+          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: { $in: jeIds } }, opt)
+          : Promise.resolve(),
+        CreditNoteModel.deleteOne({ _id: cn.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'CREDIT_NOTE_DELETED',
+            entityType: 'credit_note',
+            entityId: cn.id,
+            newValueJson: { creditNoteNumber: cn.creditNoteNumber, amount: cn.amount },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: cn.id });
+  })
+);
+
+// Delete Payment (reverses invoice/expense paid amounts, bank balance, and GL entries)
+accountingRouter.delete(
+  '/payments/:id',
+  requirePermission('invoices.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const pay = normalizeDoc<any>(
+      await PaymentModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!pay) throw new HttpError(404, 'Payment not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      const [allocRaw, jeRaw] = await Promise.all([
+        PaymentAllocationModel.find({ companyId: u.companyId, paymentId: pay.id }, null, opt).lean(),
+        JournalEntryModel.find(
+          {
+            companyId: u.companyId,
+            referenceId: pay.id,
+            referenceType: { $in: ['Payment', 'PaymentAllocation'] },
+          },
+          null,
+          opt
+        ).lean(),
+      ]);
+
+      const allocs = normalizeDocs<any>(allocRaw);
+      const jes = normalizeDocs<any>(jeRaw);
+
+      for (const a of allocs) {
+        const allocAmt = Number(a.allocatedAmount || 0);
+        if (a.invoiceId) {
+          const inv = normalizeDoc<any>(
+            await InvoiceModel.findOne({ _id: a.invoiceId, companyId: u.companyId }, null, opt).lean()
+          );
+          if (inv) {
+            const nextPaid = Math.max(0, Number(inv.paidAmount || 0) - allocAmt);
+            const nextStatus =
+              nextPaid <= 0.01 ? 'Issued' : nextPaid >= Number(inv.totalAmount) - 0.01 ? 'Paid' : 'Partially Paid';
+            await InvoiceModel.updateOne(
+              { _id: inv.id, companyId: u.companyId },
+              { $set: { paidAmount: nextPaid.toFixed(4), status: nextStatus } },
+              opt
+            );
+          }
+        }
+        if (a.expenseId) {
+          const exp = normalizeDoc<any>(
+            await ExpenseModel.findOne({ _id: a.expenseId, companyId: u.companyId }, null, opt).lean()
+          );
+          if (exp) {
+            const nextPaid = Math.max(0, Number(exp.paidAmount || 0) - allocAmt);
+            const nextStatus =
+              nextPaid <= 0.01 ? 'Unpaid' : nextPaid >= Number(exp.totalAmount) - 0.01 ? 'Paid' : 'Partially Paid';
+            await ExpenseModel.updateOne(
+              { _id: exp.id, companyId: u.companyId },
+              { $set: { paidAmount: nextPaid.toFixed(4), paymentStatus: nextStatus } },
+              opt
+            );
+          }
+        }
+      }
+
+      if (pay.bankAccountId) {
+        const bank = normalizeDoc<any>(
+          await BankAccountModel.findOne({ _id: pay.bankAccountId, companyId: u.companyId }, null, opt).lean()
+        );
+        if (bank) {
+          const reverseDelta = pay.paymentDirection === 'Inbound' ? -Number(pay.amount || 0) : Number(pay.amount || 0);
+          await BankAccountModel.updateOne(
+            { _id: bank.id },
+            { $set: { currentBalance: (Number(bank.currentBalance || 0) + reverseDelta).toFixed(4) } },
+            opt
+          );
+        }
+      }
+
+      const jeIds = jes.map((j) => j.id);
+      await Promise.all([
+        jeIds.length > 0
+          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: { $in: jeIds } }, opt)
+          : Promise.resolve(),
+        jeIds.length > 0
+          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: { $in: jeIds } }, opt)
+          : Promise.resolve(),
+        PaymentAllocationModel.deleteMany({ companyId: u.companyId, paymentId: pay.id }, opt),
+        PaymentModel.deleteOne({ _id: pay.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'PAYMENT_DELETED',
+            entityType: 'payment',
+            entityId: pay.id,
+            newValueJson: { paymentNumber: pay.paymentNumber, amount: pay.amount },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: pay.id });
+  })
+);
+
+// Delete Journal Voucher
+accountingRouter.delete(
+  '/ledger/journal/:id',
+  requirePermission('ledger.post'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const je = normalizeDoc<any>(
+      await JournalEntryModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!je) throw new HttpError(404, 'Journal entry not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        JournalEntryModel.updateMany(
+          { companyId: u.companyId, reversedEntryId: je.id },
+          { $set: { reversedEntryId: null } },
+          opt
+        ),
+        JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: je.id }, opt),
+        JournalEntryModel.deleteOne({ _id: je.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'JOURNAL_ENTRY_DELETED',
+            entityType: 'journal_entry',
+            entityId: je.id,
+            newValueJson: { voucherNumber: je.voucherNumber, description: je.description },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: je.id });
+  })
+);
+
+// Delete Bank Account
+accountingRouter.delete(
+  '/ledger/banks/:id',
+  requirePermission('ledger.post'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const bank = normalizeDoc<any>(
+      await BankAccountModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!bank) throw new HttpError(404, 'Bank account not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        PaymentModel.updateMany({ companyId: u.companyId, bankAccountId: bank.id }, { $set: { bankAccountId: null } }, opt),
+        BankReconciliationModel.deleteMany({ companyId: u.companyId, bankAccountId: bank.id }, opt),
+        BankAccountModel.deleteOne({ _id: bank.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'BANK_ACCOUNT_DELETED',
+            entityType: 'bank_account',
+            entityId: bank.id,
+            newValueJson: { accountName: bank.accountName, accountCode: bank.accountCode },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: bank.id });
+  })
+);
+
+// Delete Fiscal Period
+accountingRouter.delete(
+  '/fiscal-periods/:id',
+  requirePermission('ledger.post'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const period = normalizeDoc<any>(
+      await FiscalPeriodModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!period) throw new HttpError(404, 'Fiscal period not found');
+
+    await Promise.all([
+      FiscalPeriodModel.deleteOne({ _id: period.id, companyId: u.companyId }),
+      createDoc(AuditLogModel, {
+        companyId: u.companyId,
+        userId: u.userId,
+        userEmail: u.email,
+        action: 'FISCAL_PERIOD_DELETED',
+        entityType: 'fiscal_period',
+        entityId: period.id,
+        newValueJson: { name: period.name },
+      }),
+    ]);
+
+    res.json({ ok: true, id: period.id });
   })
 );

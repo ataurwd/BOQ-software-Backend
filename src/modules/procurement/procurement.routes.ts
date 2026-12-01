@@ -12,7 +12,9 @@ import {
   BankAccountModel,
   JournalEntryModel,
   JournalEntryLineModel,
+  PaymentAllocationModel,
   ActivityHistoryModel,
+  AuditLogModel,
   createDoc,
   insertManyDocs,
   normalizeDoc,
@@ -483,25 +485,22 @@ procurementRouter.get(
     const projMap = new Map(normalizeDocs<any>(projRaw).map((p) => [p.id, p]));
     const supMap = new Map(normalizeDocs<any>(supRaw).map((s) => [s.id, s]));
 
-    const rows = normalizeDocs<any>(poRaw)
-      .map((po) => {
-        const proj = projMap.get(po.projectId);
-        if (!proj) return null;
-        return {
-          id: po.id,
-          projectId: po.projectId,
-          projectName: proj.name,
-          supplierId: po.supplierId,
-          supplierName: po.supplierId ? supMap.get(po.supplierId)?.name ?? null : null,
-          poNumber: po.poNumber,
-          poDate: po.poDate,
-          expectedDate: po.expectedDate,
-          status: po.status,
-          totalAmount: po.totalAmount,
-          notes: po.notes,
-        };
-      })
-      .filter(Boolean);
+    const rows = normalizeDocs<any>(poRaw).map((po) => {
+      const proj = po.projectId ? projMap.get(po.projectId) : null;
+      return {
+        id: po.id,
+        projectId: po.projectId,
+        projectName: proj?.name || (po.projectId ? 'Archived Project' : 'Unlinked Project'),
+        supplierId: po.supplierId,
+        supplierName: po.supplierId ? supMap.get(po.supplierId)?.name ?? null : null,
+        poNumber: po.poNumber,
+        poDate: po.poDate,
+        expectedDate: po.expectedDate,
+        status: po.status,
+        totalAmount: po.totalAmount,
+        notes: po.notes,
+      };
+    });
 
     res.json(rows);
   })
@@ -561,5 +560,119 @@ procurementRouter.post(
     });
 
     res.status(201).json(created);
+  })
+);
+
+procurementRouter.delete(
+  '/purchase-orders/:id',
+  requirePermission('projects.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const po = normalizeDoc<any>(
+      await PurchaseOrderModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!po) throw new HttpError(404, 'Purchase order not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      await Promise.all([
+        PurchaseOrderItemModel.deleteMany({ purchaseOrderId: po.id, companyId: u.companyId }, opt),
+        PurchaseOrderModel.deleteOne({ _id: po.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'PO_DELETED',
+            entityType: 'purchase_order',
+            entityId: po.id,
+            newValueJson: { poNumber: po.poNumber, totalAmount: po.totalAmount },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: po.id });
+  })
+);
+
+procurementRouter.delete(
+  '/expenses/:id',
+  requirePermission('expenses.create'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const exp = normalizeDoc<any>(
+      await ExpenseModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!exp) throw new HttpError(404, 'Expense not found');
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      const [allocRaw, jeRaw] = await Promise.all([
+        PaymentAllocationModel.find({ companyId: u.companyId, expenseId: exp.id }, null, opt).lean(),
+        JournalEntryModel.find(
+          {
+            companyId: u.companyId,
+            referenceId: exp.id,
+            referenceType: { $in: ['Expense', 'ExpenseSettlement'] },
+          },
+          null,
+          opt
+        ).lean(),
+      ]);
+
+      const allocs = normalizeDocs<any>(allocRaw);
+      const jes = normalizeDocs<any>(jeRaw);
+      const allocSum = allocs.reduce((s, a) => s + Number(a.allocatedAmount || 0), 0);
+      const directPaid = Math.max(0, Number(exp.paidAmount || 0) - allocSum);
+
+      if (isExpensePosted(exp) && directPaid > 0.001) {
+        let payChannelCode = '1020';
+        if (exp.paymentMethod === 'Cash') payChannelCode = '1010';
+        else if (exp.paymentMethod === 'bKash') payChannelCode = '1030';
+        else if (exp.paymentMethod === 'Nagad') payChannelCode = '1035';
+
+        const bank = normalizeDoc<any>(
+          await BankAccountModel.findOne({ companyId: u.companyId, accountCode: payChannelCode }, null, opt).lean()
+        );
+        if (bank) {
+          await BankAccountModel.updateOne(
+            { _id: bank.id },
+            { $set: { currentBalance: (Number(bank.currentBalance) + directPaid).toFixed(4) } },
+            opt
+          );
+        }
+      }
+
+      const jeIds = jes.map((j) => j.id);
+      await Promise.all([
+        jeIds.length > 0
+          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: { $in: jeIds } }, opt)
+          : Promise.resolve(),
+        jeIds.length > 0
+          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: { $in: jeIds } }, opt)
+          : Promise.resolve(),
+        PaymentAllocationModel.deleteMany({ companyId: u.companyId, expenseId: exp.id }, opt),
+        ExpenseApprovalModel.deleteMany({ companyId: u.companyId, expenseId: exp.id }, opt),
+        ExpenseModel.deleteOne({ _id: exp.id, companyId: u.companyId }, opt),
+        createDoc(
+          AuditLogModel,
+          {
+            companyId: u.companyId,
+            userId: u.userId,
+            userEmail: u.email,
+            action: 'EXPENSE_DELETED',
+            entityType: 'expense',
+            entityId: exp.id,
+            newValueJson: { expenseCode: exp.expenseCode, totalAmount: exp.totalAmount },
+          },
+          session
+        ),
+      ]);
+    });
+
+    res.json({ ok: true, id: exp.id });
   })
 );
