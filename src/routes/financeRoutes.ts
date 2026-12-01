@@ -337,12 +337,14 @@ financeRouter.get('/clients', requirePermission('projects.view'), async (req: Au
 financeRouter.post('/clients', requirePermission('projects.edit'), async (req: AuthRequest, res) => {
   try {
     const u = req.authUser!;
+    const name = String(req.body.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'Client name is required' });
     const count = await ClientModel.countDocuments({ companyId: u.companyId });
     const code = `CL-${String(count + 1).padStart(3, '0')}`;
     const created = await createDoc(ClientModel, {
       companyId: u.companyId,
       code,
-      name: String(req.body.name || '').trim(),
+      name,
       contactPerson: String(req.body.contactPerson || ''),
       phone: String(req.body.phone || ''),
       email: String(req.body.email || ''),
@@ -350,6 +352,7 @@ financeRouter.post('/clients', requirePermission('projects.edit'), async (req: A
       city: String(req.body.city || 'Dhaka'),
       clientType: String(req.body.clientType || 'Residential'),
       tinNumber: String(req.body.tinNumber || ''),
+      notes: String(req.body.notes || ''),
     });
     res.status(201).json(created);
   } catch {
@@ -382,17 +385,20 @@ financeRouter.get('/suppliers', requirePermission('materials.view'), async (req:
 financeRouter.post('/suppliers', requirePermission('materials.edit'), async (req: AuthRequest, res) => {
   try {
     const u = req.authUser!;
+    const name = String(req.body.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'Supplier name is required' });
     const count = await SupplierModel.countDocuments({ companyId: u.companyId });
     const created = await createDoc(SupplierModel, {
       companyId: u.companyId,
       code: `SUP-${String(count + 1).padStart(3, '0')}`,
-      name: String(req.body.name || '').trim(),
+      name,
       contactPerson: String(req.body.contactPerson || ''),
       phone: String(req.body.phone || ''),
       email: String(req.body.email || ''),
       address: String(req.body.address || ''),
       category: String(req.body.category || 'Board & Laminate'),
       paymentTerms: String(req.body.paymentTerms || 'Net 30'),
+      openingBalance: String(Number(req.body.openingBalance || 0)),
     });
     res.status(201).json(created);
   } catch {
@@ -424,16 +430,19 @@ financeRouter.get('/contractors', requirePermission('projects.view'), async (req
 financeRouter.post('/contractors', requirePermission('projects.edit'), async (req: AuthRequest, res) => {
   try {
     const u = req.authUser!;
+    const name = String(req.body.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'Contractor name is required' });
     const count = await ContractorModel.countDocuments({ companyId: u.companyId });
     const created = await createDoc(ContractorModel, {
       companyId: u.companyId,
       code: `CON-${String(count + 1).padStart(3, '0')}`,
-      name: String(req.body.name || '').trim(),
+      name,
       specialty: String(req.body.specialty || 'Carpentry & Joinery'),
       phone: String(req.body.phone || ''),
       email: String(req.body.email || ''),
       address: String(req.body.address || ''),
       dailyOrRateInfo: String(req.body.dailyOrRateInfo || ''),
+      openingBalance: String(Number(req.body.openingBalance || 0)),
     });
     res.status(201).json(created);
   } catch {
@@ -562,8 +571,11 @@ financeRouter.post('/materials/:id/rate', requirePermission('materials.edit'), a
           $set: {
             purchaseRate: String(req.body.purchaseRate ?? existingRate.purchaseRate),
             labourRate: String(req.body.labourRate ?? existingRate.labourRate),
+            installationRate: String(req.body.installationRate ?? existingRate.installationRate ?? 0),
+            transportCost: String(req.body.transportCost ?? existingRate.transportCost ?? 0),
             recommendedSellingRate: String(req.body.recommendedSellingRate ?? existingRate.recommendedSellingRate),
             minSellingRate: String(req.body.minSellingRate ?? existingRate.minSellingRate),
+            markupPct: String(req.body.markupPct ?? existingRate.markupPct ?? 25),
             effectiveDate: new Date().toISOString().slice(0, 10),
             updatedAt: new Date(),
           },
@@ -576,8 +588,11 @@ financeRouter.post('/materials/:id/rate', requirePermission('materials.edit'), a
         supplierId: req.body.supplierId || null,
         purchaseRate: String(req.body.purchaseRate || 0),
         labourRate: String(req.body.labourRate || 0),
+        installationRate: String(req.body.installationRate || 0),
+        transportCost: String(req.body.transportCost || 0),
         recommendedSellingRate: String(req.body.recommendedSellingRate || 0),
         minSellingRate: String(req.body.minSellingRate || 0),
+        markupPct: String(req.body.markupPct || 25),
         effectiveDate: new Date().toISOString().slice(0, 10),
         isPreferred: true,
       });

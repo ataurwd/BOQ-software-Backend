@@ -142,13 +142,18 @@ boqRouter.patch('/projects/:id', requirePermission('projects.edit'), async (req:
         {
           $set: {
             name: req.body.name ?? existing.name,
+            clientId: req.body.clientId !== undefined ? req.body.clientId || null : existing.clientId,
+            projectType: req.body.projectType ?? existing.projectType,
+            totalAreaSft: req.body.totalAreaSft !== undefined ? String(req.body.totalAreaSft) : existing.totalAreaSft,
             status: req.body.status ?? existing.status,
             estimatedBudget: req.body.estimatedBudget !== undefined ? String(req.body.estimatedBudget) : existing.estimatedBudget,
             approvedContractValue:
               req.body.approvedContractValue !== undefined ? String(req.body.approvedContractValue) : existing.approvedContractValue,
             address: req.body.address ?? existing.address,
+            startDate: req.body.startDate ?? existing.startDate,
             expectedCompletionDate: req.body.expectedCompletionDate ?? existing.expectedCompletionDate,
             actualCompletionDate: req.body.actualCompletionDate ?? existing.actualCompletionDate,
+            description: req.body.description ?? existing.description,
             updatedAt: new Date(),
           },
         },
