@@ -129,7 +129,7 @@ quotationsRouter.post(
 
     const proj = normalizeDoc<any>(projRaw);
     if (!proj) throw new HttpError(404, 'Project not found');
-    const bItems = normalizeDocs<any>(bItemsRaw);
+    const bItems = normalizeDocs<any>(bItemsRaw).filter((bi) => !bi.isSection);
 
     const subtotal = bItems.reduce((s, it) => s.plus(new Decimal(it.totalAmount)), new Decimal(0));
     const disc = new Decimal(discountAmount || 0);

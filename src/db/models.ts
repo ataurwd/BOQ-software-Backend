@@ -109,7 +109,17 @@ const companySettingsSchema = buildSchema(
     termsAndConditions: {
       type: String,
       default:
-        '1. 50% advance upon quotation approval.\n2. 30% upon material procurement & framing.\n3. 20% upon installation & handover.',
+        '1. The schedule work will be completed within 20 to 25 days of receiving work order & 50% advance payment.\n2. The Price offered includes all materials & labors cost and the cost may vary due to change of market rate of materials and labor.\n3. Designs to be approved by the client before start of work & any modification will not be entertained after that or during construction work.\n4. Any modification on approved design & specification will be considered as additional work with extra cost & extra time.\n5. During working period the customer can not engage any other Interior Designer.\n6. The schedule of work will be completely managed & supervised by Studio Team.\n7. The final payable amount will be determined based on the actual interior constructed area.',
+    },
+    defaultIntro: {
+      type: String,
+      default:
+        'Dear Sir,\nThis is for your kind information that the financial proposal for interior decoration works of your apartment is ready by present market materials rate.\n\nThis rate may be vary at the working time.',
+    },
+    defaultPayment: {
+      type: String,
+      default:
+        'We will start the Design & 3D modelling after consultancy charge is paid as confirmation.\n\nAfter the approval of design the following payment method will be applicable :\n50% payment with the work order to start the work.\n45% as running bill after 40% of work completion.\n5% after completion the total work.',
     },
     warrantyText: { type: String, default: '12 months workmanship & hardware warranty from handover date.' },
     exclusionsText: {
@@ -278,9 +288,26 @@ const projectAssignmentSchema = buildSchema(
 const boqHeaderSchema = buildSchema(
   {
     companyId: { type: String, required: true, index: true },
-    projectId: { type: String, required: true },
+    projectId: { type: String, default: null },
+    clientId: { type: String, default: null },
     boqCode: { type: String, required: true },
+    boqDate: { type: String, default: '' },
     title: { type: String, required: true },
+    subject: { type: String, default: 'Financial proposal of interior decoration works' },
+    introText: { type: String, default: '' },
+    clientName: { type: String, default: '' },
+    clientPhone: { type: String, default: '' },
+    clientEmail: { type: String, default: '' },
+    clientAddress: { type: String, default: '' },
+    projectLocation: { type: String, default: '' },
+    currency: { type: String, default: 'BDT' },
+    subtotal: { type: Number, default: 0 },
+    discountType: { type: String, default: 'fixed' },
+    discountValue: { type: Number, default: 0 },
+    discountAmount: { type: Number, default: 0 },
+    grandTotal: { type: Number, default: 0 },
+    paymentTerms: { type: String, default: '' },
+    termsNotes: { type: String, default: '' },
     activeVersionId: { type: String, default: null },
     status: { type: String, default: 'Draft', required: true },
     measurementMode: { type: String, default: 'shorthand', required: true },
@@ -333,11 +360,14 @@ const boqItemSchema = buildSchema(
     companyId: { type: String, required: true, index: true },
     boqVersionId: { type: String, required: true, index: true },
     sectionId: { type: String, default: null },
+    isSection: { type: Boolean, default: false, required: true },
     slNumber: { type: Number, default: 1, required: true },
     itemCode: { type: String, required: true },
     workCategory: { type: String, required: true },
     location: { type: String, default: 'General', required: true },
     description: { type: String, required: true },
+    itemDescription: { type: String, default: '' },
+    materialSpec: { type: String, default: '' },
     calcMethod: { type: String, default: 'face_area', required: true },
     lengthInput: { type: String, default: '0' },
     widthHeightInput: { type: String, default: '0' },

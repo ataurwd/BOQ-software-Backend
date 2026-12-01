@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   ProjectModel,
+  ClientModel,
   ProjectRoomModel,
   BoqHeaderModel,
   BoqVersionModel,
@@ -10,6 +11,7 @@ import {
   BoqTemplateItemModel,
   MaterialRecipeModel,
   MaterialRecipeItemModel,
+  CompanyModel,
   CompanySettingsModel,
   ActivityHistoryModel,
   AuditLogModel,
@@ -25,74 +27,177 @@ import {
   calculateBoqRow,
   CalcMethod,
   MeasurementMode,
-  CostingMode,
-  DeductionScope,
   serializeMeasurementResult,
 } from '../../utils/measurement.ts';
+import {
+  buildComputedBoqItems,
+  computeDiscountAndGrandTotal,
+} from './boq.helpers.ts';
 
 export const boqRouter = Router();
 boqRouter.use(requireAuth);
 
-// List all BOQs
+async function generateUniqueBoqCode(companyId: string, preferred?: string): Promise<string> {
+  const year = new Date().getUTCFullYear();
+  if (preferred && String(preferred).trim()) {
+    const clean = String(preferred).trim();
+    const exists = await BoqHeaderModel.exists({ companyId, boqCode: clean });
+    if (!exists) return clean;
+  }
+  const count = await BoqHeaderModel.countDocuments({ companyId });
+  let seq = count + 1;
+  while (seq < count + 500) {
+    const candidate = `BOQ-${year}-${String(seq).padStart(4, '0')}`;
+    const exists = await BoqHeaderModel.exists({ companyId, boqCode: candidate });
+    if (!exists) return candidate;
+    seq += 1;
+  }
+  return `BOQ-${year}-${Date.now().toString().slice(-5)}`;
+}
+
+// List all BOQs (with optional status & search query filters)
 boqRouter.get(
   '/boqs',
   requirePermission('boq.view'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const [headerDocs, projDocs, verDocs] = await Promise.all([
-      BoqHeaderModel.find({ companyId: u.companyId }).sort({ updatedAt: -1 }).lean(),
-      ProjectModel.find({ companyId: u.companyId }).select('name projectCode').lean(),
+    const statusFilter = String(req.query.status || '').trim().toLowerCase();
+    const searchQuery = String(req.query.q || '').trim().toLowerCase();
+
+    const [headerDocs, projDocs, clientDocs, verDocs] = await Promise.all([
+      BoqHeaderModel.find({ companyId: u.companyId }).sort({ createdAt: -1, updatedAt: -1 }).lean(),
+      ProjectModel.find({ companyId: u.companyId }).select('name projectCode clientId address').lean(),
+      ClientModel.find({ companyId: u.companyId }).select('name phone email address').lean(),
       BoqVersionModel.find({ companyId: u.companyId }).lean(),
     ]);
 
     const projMap = new Map(normalizeDocs<any>(projDocs).map((p) => [p.id, p]));
+    const clientMap = new Map(normalizeDocs<any>(clientDocs).map((c) => [c.id, c]));
     const versions = normalizeDocs<any>(verDocs);
 
     const enriched = normalizeDocs<any>(headerDocs)
       .map((h) => {
-        const proj = projMap.get(h.projectId);
-        if (!proj) return null;
+        const proj = h.projectId ? projMap.get(h.projectId) : null;
+        const resolvedClientId = h.clientId || proj?.clientId || null;
+        const cli = resolvedClientId ? clientMap.get(resolvedClientId) : null;
         const myVersions = versions
           .filter((v) => v.boqHeaderId === h.id)
           .sort((a, b) => b.versionNumber - a.versionNumber);
         const activeVer = myVersions.find((v) => v.id === h.activeVersionId) || myVersions[0];
+
+        const verCost = activeVer ? Number(activeVer.totalEstimatedCost) : 0;
+        const verAmount = activeVer ? Number(activeVer.totalSellingAmount) : 0;
+        const subtotal = h.subtotal && Number(h.subtotal) > 0 ? Number(h.subtotal) : verAmount;
+        const discountAmount = Number(h.discountAmount || 0);
+        const grandTotal =
+          h.grandTotal !== undefined && h.grandTotal !== null && (Number(h.grandTotal) > 0 || discountAmount > 0)
+            ? Number(h.grandTotal)
+            : verAmount;
+
         return {
           id: h.id,
-          projectId: h.projectId,
-          projectName: proj.name,
-          projectCode: proj.projectCode,
+          projectId: h.projectId || null,
+          projectName: proj?.name || h.projectLocation || 'Independent Client BOQ',
+          projectCode: proj?.projectCode || '',
+          clientId: resolvedClientId,
+          clientName: h.clientName || cli?.name || '',
+          clientPhone: h.clientPhone || cli?.phone || '',
+          clientEmail: h.clientEmail || cli?.email || '',
+          clientAddress: h.clientAddress || cli?.address || '',
+          projectLocation: h.projectLocation || proj?.address || '',
           boqCode: h.boqCode,
+          boqDate: h.boqDate || new Date(h.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric' }),
           title: h.title,
+          subject: h.subject || '',
+          currency: h.currency || 'BDT',
+          subtotal,
+          discountType: h.discountType || 'fixed',
+          discountValue: Number(h.discountValue || 0),
+          discountAmount,
+          grandTotal,
           activeVersionId: h.activeVersionId,
-          status: h.status,
+          status: h.status || 'Draft',
           measurementMode: h.measurementMode,
+          createdAt: h.createdAt,
           updatedAt: h.updatedAt,
           versions: myVersions,
-          totalCost: activeVer ? Number(activeVer.totalEstimatedCost) : 0,
-          totalAmount: activeVer ? Number(activeVer.totalSellingAmount) : 0,
+          totalCost: verCost,
+          totalAmount: grandTotal,
           totalProfit: activeVer ? Number(activeVer.totalProfit) : 0,
           activeVersionLabel: activeVer?.versionLabel || 'Draft V1',
         };
       })
-      .filter(Boolean);
+      .filter((row) => {
+        if (statusFilter && statusFilter !== 'all') {
+          const st = String(row.status || '').toLowerCase();
+          if (statusFilter === 'approved') {
+            if (!st.includes('approved')) return false;
+          } else if (statusFilter === 'sent') {
+            if (!st.includes('sent')) return false;
+          } else if (st !== statusFilter) {
+            return false;
+          }
+        }
+        if (searchQuery) {
+          const hay = [
+            row.boqCode,
+            row.title,
+            row.clientName,
+            row.clientPhone,
+            row.projectLocation,
+            row.projectName,
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(searchQuery)) return false;
+        }
+        return true;
+      });
 
     res.json(enriched);
   })
 );
 
-// Create BOQ Header + Initial Draft V1
+// Create BOQ Header + Initial Draft V1 + Optional Inline Items (Architectural & Engineering formats)
 boqRouter.post(
   '/boqs',
   requirePermission('boq.edit'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const { projectId, title, measurementMode = 'shorthand', notes = '' } = req.body;
-    if (!projectId || !title) {
-      throw new HttpError(400, 'Project and BOQ title are required');
+    const {
+      projectId = null,
+      clientId = null,
+      boqCode: rawBoqCode,
+      boqDate = '',
+      title,
+      subject = 'Financial proposal of interior decoration works',
+      introText = '',
+      clientName = '',
+      clientPhone = '',
+      clientEmail = '',
+      clientAddress = '',
+      projectLocation = '',
+      currency = 'BDT',
+      status = 'Draft',
+      discountType = 'fixed',
+      discountValue = 0,
+      paymentTerms = '',
+      termsNotes = '',
+      measurementMode = 'shorthand',
+      notes = '',
+      items = [],
+    } = req.body;
+
+    const cleanTitle = String(title || '').trim() || (clientName ? 'Interior Decoration Works' : '');
+    if (!cleanTitle) {
+      throw new HttpError(400, 'BOQ title or client name is required');
     }
 
-    const count = await BoqHeaderModel.countDocuments({ companyId: u.companyId });
-    const boqCode = `BOQ-${String(count + 1).padStart(3, '0')}`;
+    const [boqCode, settingsRaw] = await Promise.all([
+      generateUniqueBoqCode(u.companyId, rawBoqCode),
+      CompanySettingsModel.findOne({ companyId: u.companyId }).select('billingRoundingIncrement').lean(),
+    ]);
+    const roundingInc = normalizeDoc<any>(settingsRaw)?.billingRoundingIncrement || '0';
 
     const created = await runInTransaction(async (session) => {
       const opt = sessionOpt(session);
@@ -100,12 +205,24 @@ boqRouter.post(
         BoqHeaderModel,
         {
           companyId: u.companyId,
-          projectId,
+          projectId: projectId || null,
+          clientId: clientId || null,
           boqCode,
-          title: String(title).trim(),
-          status: 'Draft',
+          boqDate: String(boqDate || ''),
+          title: cleanTitle,
+          subject: String(subject || ''),
+          introText: String(introText || ''),
+          clientName: String(clientName || ''),
+          clientPhone: String(clientPhone || ''),
+          clientEmail: String(clientEmail || ''),
+          clientAddress: String(clientAddress || ''),
+          projectLocation: String(projectLocation || ''),
+          currency: String(currency || 'BDT'),
+          status: String(status || 'Draft'),
           measurementMode,
-          notes,
+          notes: String(notes || ''),
+          paymentTerms: String(paymentTerms || ''),
+          termsNotes: String(termsNotes || ''),
           createdBy: u.userId,
         },
         session
@@ -125,10 +242,53 @@ boqRouter.post(
         session
       );
 
+      let savedItems: any[] = [];
+      let sumCost = 0;
+      let sumAmount = 0;
+
+      if (Array.isArray(items) && items.length > 0) {
+        const calcRes = buildComputedBoqItems({
+          items,
+          companyId: u.companyId,
+          boqVersionId: v1.id,
+          measurementMode,
+          roundingInc,
+        });
+        sumCost = calcRes.sumCost;
+        sumAmount = calcRes.sumAmount;
+        if (calcRes.computedRows.length > 0) {
+          savedItems = await insertManyDocs(BoqItemModel, calcRes.computedRows, session);
+        }
+      }
+
+      const totals = computeDiscountAndGrandTotal(sumAmount, discountType, discountValue);
+      const totalProfit = Number((sumAmount - sumCost).toFixed(2));
+
+      await BoqVersionModel.updateOne(
+        { _id: v1.id },
+        {
+          $set: {
+            totalEstimatedCost: sumCost.toFixed(4),
+            totalSellingAmount: sumAmount.toFixed(4),
+            totalProfit: totalProfit.toFixed(4),
+          },
+        },
+        opt
+      );
+
       const updatedHeader = normalizeDoc<any>(
         await BoqHeaderModel.findOneAndUpdate(
           { _id: header.id },
-          { $set: { activeVersionId: v1.id } },
+          {
+            $set: {
+              activeVersionId: v1.id,
+              subtotal: totals.subtotal,
+              discountType: totals.discountType,
+              discountValue: totals.discountValue,
+              discountAmount: totals.discountAmount,
+              grandTotal: totals.grandTotal,
+            },
+          },
           { new: true, ...opt }
         ).lean()
       );
@@ -137,24 +297,371 @@ boqRouter.post(
         ActivityHistoryModel,
         {
           companyId: u.companyId,
-          projectId,
+          projectId: projectId || null,
           userId: u.userId,
           userName: u.fullName,
           actionType: 'BOQ_CREATED',
-          title: `Created ${boqCode} (${title})`,
-          details: 'Initialized Draft V1 in Bangladeshi feet-inch mode.',
+          title: `Created ${boqCode} (${cleanTitle})`,
+          details: clientName
+            ? `Client: ${clientName} · Net Total ${currency} ${totals.grandTotal.toFixed(2)}`
+            : 'Initialized Draft V1 in architectural feet-inch mode.',
         },
         session
       );
 
-      return { header: updatedHeader, version: v1 };
+      return { header: updatedHeader, version: v1, items: savedItems };
     });
 
     res.status(201).json(created);
   })
 );
 
-// Get single BOQ with versions & items
+// Update full BOQ proposal details + active unlocked version items
+boqRouter.put(
+  '/boqs/:id',
+  requirePermission('boq.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const { id } = req.params;
+    const header = normalizeDoc<any>(
+      await BoqHeaderModel.findOne({ _id: id, companyId: u.companyId }).lean()
+    );
+    if (!header) throw new HttpError(404, 'BOQ not found');
+
+    const {
+      projectId,
+      clientId,
+      boqCode,
+      boqDate,
+      title,
+      subject,
+      introText,
+      clientName,
+      clientPhone,
+      clientEmail,
+      clientAddress,
+      projectLocation,
+      currency,
+      status,
+      discountType,
+      discountValue,
+      paymentTerms,
+      termsNotes,
+      measurementMode,
+      notes,
+      items,
+      versionId: bodyVersionId,
+    } = req.body;
+
+    const targetVersionId = bodyVersionId || header.activeVersionId;
+    const version = targetVersionId
+      ? normalizeDoc<any>(await BoqVersionModel.findOne({ _id: targetVersionId, companyId: u.companyId }).lean())
+      : null;
+
+    if (Array.isArray(items) && version?.isLocked) {
+      throw new HttpError(
+        409,
+        `Version "${version.versionLabel}" is locked/approved. Clone a new revision before modifying items.`
+      );
+    }
+
+    const settingsRaw = await CompanySettingsModel.findOne({ companyId: u.companyId })
+      .select('billingRoundingIncrement')
+      .lean();
+    const roundingInc = normalizeDoc<any>(settingsRaw)?.billingRoundingIncrement || '0';
+
+    const txResult = await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      let savedItems: any[] = [];
+      let sumCost = version ? Number(version.totalEstimatedCost || 0) : 0;
+      let sumAmount = version ? Number(version.totalSellingAmount || 0) : Number(header.subtotal || 0);
+
+      if (Array.isArray(items) && version) {
+        let calcRes;
+        try {
+          calcRes = buildComputedBoqItems({
+            items,
+            companyId: u.companyId,
+            boqVersionId: version.id,
+            measurementMode: measurementMode || header.measurementMode || 'shorthand',
+            roundingInc,
+          });
+        } catch (err: any) {
+          throw new HttpError(400, err?.message || 'Failed to compute BOQ items');
+        }
+        sumCost = calcRes.sumCost;
+        sumAmount = calcRes.sumAmount;
+
+        await BoqItemModel.deleteMany({ boqVersionId: version.id, companyId: u.companyId }, opt);
+        if (calcRes.computedRows.length > 0) {
+          savedItems = await insertManyDocs(BoqItemModel, calcRes.computedRows, session);
+        }
+
+        await BoqVersionModel.updateOne(
+          { _id: version.id, companyId: u.companyId },
+          {
+            $set: {
+              totalEstimatedCost: sumCost.toFixed(4),
+              totalSellingAmount: sumAmount.toFixed(4),
+              totalProfit: (sumAmount - sumCost).toFixed(4),
+              version: (version.version || 1) + 1,
+            },
+          },
+          opt
+        );
+      }
+
+      const totals = computeDiscountAndGrandTotal(
+        sumAmount,
+        discountType !== undefined ? discountType : header.discountType,
+        discountValue !== undefined ? discountValue : header.discountValue
+      );
+
+      const cleanBoqCode = boqCode !== undefined ? String(boqCode).trim() || header.boqCode : header.boqCode;
+      if (cleanBoqCode !== header.boqCode) {
+        const dup = await BoqHeaderModel.findOne({
+          companyId: u.companyId,
+          boqCode: cleanBoqCode,
+          _id: { $ne: header.id },
+        }).lean();
+        if (dup) {
+          throw new HttpError(409, `BOQ Reference # "${cleanBoqCode}" already exists.`);
+        }
+      }
+
+      const updatedHeader = normalizeDoc<any>(
+        await BoqHeaderModel.findOneAndUpdate(
+          { _id: header.id, companyId: u.companyId },
+          {
+            $set: {
+              ...(projectId !== undefined ? { projectId: projectId || null } : {}),
+              ...(clientId !== undefined ? { clientId: clientId || null } : {}),
+              boqCode: cleanBoqCode,
+              ...(boqDate !== undefined ? { boqDate: String(boqDate) } : {}),
+              ...(title !== undefined ? { title: String(title).trim() || header.title } : {}),
+              ...(subject !== undefined ? { subject: String(subject) } : {}),
+              ...(introText !== undefined ? { introText: String(introText) } : {}),
+              ...(clientName !== undefined ? { clientName: String(clientName) } : {}),
+              ...(clientPhone !== undefined ? { clientPhone: String(clientPhone) } : {}),
+              ...(clientEmail !== undefined ? { clientEmail: String(clientEmail) } : {}),
+              ...(clientAddress !== undefined ? { clientAddress: String(clientAddress) } : {}),
+              ...(projectLocation !== undefined ? { projectLocation: String(projectLocation) } : {}),
+              ...(currency !== undefined ? { currency: String(currency || 'BDT') } : {}),
+              ...(status !== undefined ? { status: String(status) } : {}),
+              ...(paymentTerms !== undefined ? { paymentTerms: String(paymentTerms) } : {}),
+              ...(termsNotes !== undefined ? { termsNotes: String(termsNotes) } : {}),
+              ...(measurementMode !== undefined ? { measurementMode: String(measurementMode) } : {}),
+              ...(notes !== undefined ? { notes: String(notes) } : {}),
+              subtotal: totals.subtotal,
+              discountType: totals.discountType,
+              discountValue: totals.discountValue,
+              discountAmount: totals.discountAmount,
+              grandTotal: totals.grandTotal,
+              updatedAt: new Date(),
+            },
+          },
+          { new: true, ...opt }
+        ).lean()
+      );
+
+      await createDoc(
+        ActivityHistoryModel,
+        {
+          companyId: u.companyId,
+          projectId: updatedHeader.projectId || null,
+          userId: u.userId,
+          userName: u.fullName,
+          actionType: 'BOQ_SAVED',
+          title: `Updated ${updatedHeader.boqCode} (${updatedHeader.title})`,
+          details: `${savedItems.length} items · Grand Total ${updatedHeader.currency || 'BDT'} ${totals.grandTotal.toFixed(2)}`,
+        },
+        session
+      );
+
+      return { header: updatedHeader, items: savedItems, totals };
+    });
+
+    res.json(txResult);
+  })
+);
+
+// Duplicate existing BOQ into a fresh Draft BOQ
+boqRouter.post(
+  '/boqs/:id/duplicate',
+  requirePermission('boq.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const header = normalizeDoc<any>(
+      await BoqHeaderModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!header) throw new HttpError(404, 'BOQ not found');
+
+    const newBoqCode = await generateUniqueBoqCode(u.companyId);
+    const srcVersion = header.activeVersionId
+      ? normalizeDoc<any>(await BoqVersionModel.findOne({ _id: header.activeVersionId, companyId: u.companyId }).lean())
+      : null;
+    const srcItems = srcVersion
+      ? normalizeDocs<any>(
+          await BoqItemModel.find({ boqVersionId: srcVersion.id, companyId: u.companyId })
+            .sort({ sortOrder: 1, slNumber: 1 })
+            .lean()
+        )
+      : [];
+
+    const duplicated = await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      const newHeader = await createDoc<any>(
+        BoqHeaderModel,
+        {
+          companyId: u.companyId,
+          projectId: header.projectId || null,
+          clientId: header.clientId || null,
+          boqCode: newBoqCode,
+          boqDate: header.boqDate || '',
+          title: `${header.title} (Copy)`,
+          subject: header.subject || '',
+          introText: header.introText || '',
+          clientName: header.clientName || '',
+          clientPhone: header.clientPhone || '',
+          clientEmail: header.clientEmail || '',
+          clientAddress: header.clientAddress || '',
+          projectLocation: header.projectLocation || '',
+          currency: header.currency || 'BDT',
+          subtotal: Number(header.subtotal || 0),
+          discountType: header.discountType || 'fixed',
+          discountValue: Number(header.discountValue || 0),
+          discountAmount: Number(header.discountAmount || 0),
+          grandTotal: Number(header.grandTotal || 0),
+          paymentTerms: header.paymentTerms || '',
+          termsNotes: header.termsNotes || '',
+          status: 'Draft',
+          measurementMode: header.measurementMode || 'shorthand',
+          notes: header.notes || '',
+          createdBy: u.userId,
+        },
+        session
+      );
+
+      const v1 = await createDoc<any>(
+        BoqVersionModel,
+        {
+          companyId: u.companyId,
+          boqHeaderId: newHeader.id,
+          versionLabel: 'Draft V1',
+          versionNumber: 1,
+          status: 'Draft',
+          isLocked: false,
+          totalEstimatedCost: srcVersion?.totalEstimatedCost || '0',
+          totalSellingAmount: srcVersion?.totalSellingAmount || '0',
+          totalProfit: srcVersion?.totalProfit || '0',
+          createdBy: u.userId,
+        },
+        session
+      );
+
+      if (srcItems.length > 0) {
+        await insertManyDocs(
+          BoqItemModel,
+          srcItems.map((it) => ({
+            companyId: u.companyId,
+            boqVersionId: v1.id,
+            isSection: Boolean(it.isSection),
+            slNumber: it.slNumber,
+            itemCode: it.itemCode,
+            workCategory: it.workCategory,
+            location: it.location,
+            description: it.description,
+            itemDescription: it.itemDescription || '',
+            materialSpec: it.materialSpec || '',
+            calcMethod: it.calcMethod,
+            lengthInput: it.lengthInput,
+            widthHeightInput: it.widthHeightInput,
+            depthInput: it.depthInput,
+            quantity: it.quantity,
+            unit: it.unit,
+            calculatedQty: it.calculatedQty,
+            deductionQty: it.deductionQty,
+            deductionScope: it.deductionScope,
+            netQty: it.netQty,
+            wastagePct: it.wastagePct,
+            costingMode: it.costingMode,
+            allInclusiveRate: it.allInclusiveRate,
+            materialRate: it.materialRate,
+            labourRate: it.labourRate,
+            costRate: it.costRate,
+            sellingRate: it.sellingRate,
+            totalCost: it.totalCost,
+            totalAmount: it.totalAmount,
+            profit: it.profit,
+            isManualOverride: it.isManualOverride,
+            overrideReason: it.overrideReason,
+            customFormula: it.customFormula,
+            remarks: it.remarks,
+            sortOrder: it.sortOrder,
+          })),
+          session
+        );
+      }
+
+      const finalHeader = normalizeDoc<any>(
+        await BoqHeaderModel.findOneAndUpdate(
+          { _id: newHeader.id },
+          { $set: { activeVersionId: v1.id } },
+          { new: true, ...opt }
+        ).lean()
+      );
+
+      return { header: finalHeader, version: v1 };
+    });
+
+    res.status(201).json(duplicated);
+  })
+);
+
+// Delete a BOQ and its versions/items
+boqRouter.delete(
+  '/boqs/:id',
+  requirePermission('boq.edit'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const header = normalizeDoc<any>(
+      await BoqHeaderModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!header) throw new HttpError(404, 'BOQ not found');
+
+    const verDocs = normalizeDocs<any>(
+      await BoqVersionModel.find({ boqHeaderId: header.id, companyId: u.companyId }).select('_id').lean()
+    );
+    const verIds = verDocs.map((v) => v.id);
+
+    await runInTransaction(async (session) => {
+      const opt = sessionOpt(session);
+      if (verIds.length > 0) {
+        await BoqItemModel.deleteMany({ boqVersionId: { $in: verIds }, companyId: u.companyId }, opt);
+        await BoqSectionModel.deleteMany({ boqVersionId: { $in: verIds }, companyId: u.companyId }, opt);
+      }
+      await BoqVersionModel.deleteMany({ boqHeaderId: header.id, companyId: u.companyId }, opt);
+      await BoqHeaderModel.deleteOne({ _id: header.id, companyId: u.companyId }, opt);
+      await createDoc(
+        AuditLogModel,
+        {
+          companyId: u.companyId,
+          userId: u.userId,
+          userEmail: u.email,
+          action: 'BOQ_DELETED',
+          entityType: 'boq_header',
+          entityId: header.id,
+          newValueJson: { boqCode: header.boqCode, title: header.title },
+        },
+        session
+      );
+    });
+
+    res.json({ ok: true, id: header.id });
+  })
+);
+
+// Get single BOQ with versions, items & company branding/defaults
 boqRouter.get(
   '/boqs/:id',
   requirePermission('boq.view'),
@@ -165,14 +672,21 @@ boqRouter.get(
     );
     if (!header) throw new HttpError(404, 'BOQ not found');
 
-    const [projectDoc, verDocs] = await Promise.all([
-      ProjectModel.findById(header.projectId).lean(),
+    const [projectDoc, verDocs, companyDoc, settingsDoc] = await Promise.all([
+      header.projectId ? ProjectModel.findById(header.projectId).lean() : Promise.resolve(null),
       BoqVersionModel.find({ boqHeaderId: header.id, companyId: u.companyId })
         .sort({ versionNumber: -1 })
         .lean(),
+      CompanyModel.findById(u.companyId).lean(),
+      CompanySettingsModel.findOne({ companyId: u.companyId }).lean(),
     ]);
 
     const project = normalizeDoc<any>(projectDoc);
+    const clientId = header.clientId || project?.clientId || null;
+    const client = clientId
+      ? normalizeDoc<any>(await ClientModel.findOne({ _id: clientId, companyId: u.companyId }).lean())
+      : null;
+
     const versions = normalizeDocs<any>(verDocs);
     const requestedVerId = (req.query.versionId as string) || header.activeVersionId || versions[0]?.id;
     const activeVersion = versions.find((v) => v.id === requestedVerId) || versions[0];
@@ -191,6 +705,9 @@ boqRouter.get(
     res.json({
       header,
       project,
+      client,
+      company: normalizeDoc<any>(companyDoc),
+      settings: normalizeDoc<any>(settingsDoc),
       versions,
       activeVersion,
       sections: normalizeDocs<any>(sectionDocs),
@@ -233,89 +750,26 @@ boqRouter.put(
     const roundingInc = settings?.billingRoundingIncrement || '0';
     const header = normalizeDoc<any>(headerRaw);
 
-    const computedRows: Array<Record<string, any>> = [];
-    let sumCost = 0;
-    let sumAmount = 0;
-
-    for (let i = 0; i < items.length; i++) {
-      const row = items[i];
-      if (row.isManualOverride && !String(row.overrideReason || '').trim()) {
-        throw new HttpError(400, `Row #${i + 1} (${row.itemCode || row.description}) requires an override explanation.`);
-      }
-
-      const costingMode = (row.costingMode === 'all_inclusive' ? 'all_inclusive' : 'detailed') as CostingMode;
-      const deductionScope = (row.deductionScope === 'per_item' ? 'per_item' : 'total_line') as DeductionScope;
-
-      let calc;
-      try {
-        calc = calculateBoqRow({
-          calcMethod: (row.calcMethod || 'face_area') as CalcMethod,
-          measurementMode: (row.measurementMode || measurementMode || 'shorthand') as MeasurementMode,
-          lengthInput: String(row.lengthInput ?? '0'),
-          widthHeightInput: String(row.widthHeightInput ?? '0'),
-          depthInput: String(row.depthInput ?? '0'),
-          quantity: row.quantity ?? 1,
-          deductionQty: row.deductionQty ?? 0,
-          deductionScope,
-          wastagePct: row.wastagePct ?? 0,
-          costingMode,
-          allInclusiveRate: row.allInclusiveRate ?? 0,
-          materialRate: row.materialRate ?? 0,
-          labourRate: row.labourRate ?? 0,
-          sellingRate: row.sellingRate ?? 0,
-          billingRoundingIncrement: roundingInc,
-          customFormula: row.customFormula || '',
-          manualOverrideQty: row.isManualOverride ? row.manualQty ?? row.calculatedQty : null,
-        });
-      } catch (calcErr: any) {
-        throw new HttpError(400, calcErr?.message || 'Failed to recalculate BOQ items');
-      }
-
-      sumCost += calc.totalCost.toNumber();
-      sumAmount += calc.totalAmount.toNumber();
-
-      computedRows.push({
+    let calcRes;
+    try {
+      calcRes = buildComputedBoqItems({
+        items,
         companyId: u.companyId,
         boqVersionId: versionId,
-        slNumber: i + 1,
-        itemCode: String(row.itemCode || `ITM-${String(i + 1).padStart(2, '0')}`),
-        workCategory: String(row.workCategory || 'Interior Work'),
-        location: String(row.location || 'General'),
-        description: String(row.description || 'Interior specification'),
-        calcMethod: String(row.calcMethod || 'face_area'),
-        lengthInput: String(row.lengthInput ?? '0'),
-        widthHeightInput: String(row.widthHeightInput ?? '0'),
-        depthInput: String(row.depthInput ?? '0'),
-        quantity: String(row.quantity ?? 1),
-        unit: String(row.unit || 'SFT'),
-        calculatedQty: calc.calculatedQty.toFixed(6),
-        deductionQty: calc.deductionQty.toFixed(6),
-        deductionScope,
-        netQty: calc.netQty.toFixed(6),
-        wastagePct: String(row.wastagePct ?? 0),
-        costingMode,
-        allInclusiveRate: String(row.allInclusiveRate ?? 0),
-        materialRate: String(row.materialRate ?? 0),
-        labourRate: String(row.labourRate ?? 0),
-        costRate: calc.costRate.toFixed(4),
-        sellingRate: String(row.sellingRate ?? 0),
-        totalCost: calc.totalCost.toFixed(4),
-        totalAmount: calc.totalAmount.toFixed(4),
-        profit: calc.profit.toFixed(4),
-        isManualOverride: Boolean(row.isManualOverride),
-        overrideReason: String(row.overrideReason || ''),
-        customFormula: String(row.customFormula || ''),
-        remarks: String(row.remarks || ''),
-        sortOrder: i + 1,
+        measurementMode,
+        roundingInc,
       });
+    } catch (calcErr: any) {
+      throw new HttpError(400, calcErr?.message || 'Failed to recalculate BOQ items');
     }
 
+    const { computedRows, sumCost, sumAmount } = calcRes;
     const totalProfit = sumAmount - sumCost;
 
     const txResult = await runInTransaction(async (session) => {
       const opt = sessionOpt(session);
       await BoqItemModel.deleteMany({ boqVersionId: versionId, companyId: u.companyId }, opt);
-      const inserted = await insertManyDocs(BoqItemModel, computedRows, session);
+      const inserted = computedRows.length > 0 ? await insertManyDocs(BoqItemModel, computedRows, session) : [];
 
       const nextVersion = version.version + 1;
       await BoqVersionModel.updateOne(
@@ -332,9 +786,19 @@ boqRouter.put(
       );
 
       if (header) {
+        const totals = computeDiscountAndGrandTotal(sumAmount, header.discountType, header.discountValue);
         await BoqHeaderModel.updateOne(
           { _id: header.id, companyId: u.companyId },
-          { $set: { activeVersionId: versionId, measurementMode, updatedAt: new Date() } },
+          {
+            $set: {
+              activeVersionId: versionId,
+              measurementMode,
+              subtotal: totals.subtotal,
+              discountAmount: totals.discountAmount,
+              grandTotal: totals.grandTotal,
+              updatedAt: new Date(),
+            },
+          },
           opt
         );
 
@@ -432,11 +896,14 @@ boqRouter.post(
           srcItems.map((it) => ({
             companyId: u.companyId,
             boqVersionId: newVer.id,
+            isSection: Boolean(it.isSection),
             slNumber: it.slNumber,
             itemCode: it.itemCode,
             workCategory: it.workCategory,
             location: it.location,
             description: it.description,
+            itemDescription: it.itemDescription || '',
+            materialSpec: it.materialSpec || '',
             calcMethod: it.calcMethod,
             lengthInput: it.lengthInput,
             widthHeightInput: it.widthHeightInput,
@@ -479,7 +946,7 @@ boqRouter.post(
         opt
       );
 
-      if (approveAsClientContract && srcVersion) {
+      if (approveAsClientContract && srcVersion && header.projectId) {
         await ProjectModel.updateOne(
           { _id: header.projectId },
           {

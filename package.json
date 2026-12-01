@@ -12,7 +12,7 @@
     "build": "tsc",
     "start": "node dist/src/server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/measurement.test.ts src/utils/accounting.test.ts src/middleware/auth.test.ts"
+    "test": "tsx --test src/utils/measurement.test.ts src/utils/accounting.test.ts src/middleware/auth.test.ts src/modules/boq/boq.helpers.test.ts"
   },
   "dependencies": {
     "compression": "^1.8.1",

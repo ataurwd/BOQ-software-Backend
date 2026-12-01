@@ -209,6 +209,7 @@ adminRouter.put(
               website: cData.website,
               binNumber: cData.binNumber,
               tinNumber: cData.tinNumber,
+              ...(cData.logoUrl !== undefined ? { logoUrl: String(cData.logoUrl || '') } : {}),
               updatedAt: new Date(),
             },
           }
@@ -221,6 +222,7 @@ adminRouter.put(
           { companyId: u.companyId },
           {
             $set: {
+              ...(sData.currency !== undefined ? { currency: String(sData.currency || 'BDT') } : {}),
               defaultTaxRate: String(sData.defaultTaxRate ?? 15),
               taxInclusive: Boolean(sData.taxInclusive),
               defaultProfitMargin: String(sData.defaultProfitMargin ?? 25),
@@ -232,6 +234,8 @@ adminRouter.put(
               projectPrefix: String(sData.projectPrefix ?? 'PRJ'),
               voucherPrefix: String(sData.voucherPrefix ?? 'VCH'),
               termsAndConditions: String(sData.termsAndConditions ?? ''),
+              ...(sData.defaultIntro !== undefined ? { defaultIntro: String(sData.defaultIntro || '') } : {}),
+              ...(sData.defaultPayment !== undefined ? { defaultPayment: String(sData.defaultPayment || '') } : {}),
               warrantyText: String(sData.warrantyText ?? ''),
               exclusionsText: String(sData.exclusionsText ?? ''),
               signatureTitle: String(sData.signatureTitle ?? 'Authorized Signatory'),
