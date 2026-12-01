@@ -6,11 +6,13 @@ import {
   QuotationVersionModel,
   ProjectModel,
   ClientModel,
+  BoqVersionModel,
   BoqItemModel,
   ActivityHistoryModel,
   AuditLogModel,
   createDoc,
   insertManyDocs,
+  nextSequenceNumber,
   normalizeDoc,
   normalizeDocs,
 } from '../../db/models.ts';
@@ -19,6 +21,7 @@ import { AuthRequest, requireAuth, requirePermission } from '../../middleware/au
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
 import { amountInWordsEN, amountInWordsBN } from '../../utils/accounting.ts';
 import { hasPermission } from '../../utils/rbac.ts';
+import { parseBoundedNumber, parsePagination, requireStringId } from '../../utils/validation.ts';
 
 export const quotationsRouter = Router();
 quotationsRouter.use(requireAuth);
@@ -35,11 +38,24 @@ quotationsRouter.get(
   requirePermission('quotations.view'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const [qtnRaw, projRaw, cliRaw, itemRaw] = await Promise.all([
-      QuotationModel.find({ companyId: u.companyId }).sort({ createdAt: -1 }).lean(),
+    const { limit, skip } = parsePagination(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 500,
+    });
+    const qtnRaw = await QuotationModel.find({ companyId: u.companyId })
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
+    const qtnIds = qtnRaw.map((q: any) => String(q._id));
+    const [projRaw, cliRaw, itemRaw] = await Promise.all([
       ProjectModel.find({ companyId: u.companyId }).select('name').lean(),
       ClientModel.find({ companyId: u.companyId }).select('name address phone').lean(),
-      QuotationItemModel.find({ companyId: u.companyId }).sort({ sortOrder: 1 }).lean(),
+      qtnIds.length > 0
+        ? QuotationItemModel.find({ companyId: u.companyId, quotationId: { $in: qtnIds } })
+            .sort({ sortOrder: 1 })
+            .lean()
+        : Promise.resolve([]),
     ]);
 
     const projMap = new Map(normalizeDocs<any>(projRaw).map((p) => [p.id, p]));
@@ -101,9 +117,9 @@ quotationsRouter.post(
   requirePermission('quotations.edit'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
+    const projectId = requireStringId(req.body?.projectId, 'projectId');
+    const boqVersionId = requireStringId(req.body?.boqVersionId, 'boqVersionId');
     const {
-      projectId,
-      boqVersionId,
       quotationType = 'Detailed Item-Wise',
       discountAmount = 0,
       designFee = 0,
@@ -117,26 +133,30 @@ quotationsRouter.post(
       exclusions = '',
     } = req.body;
 
-    if (!projectId || !boqVersionId) {
-      throw new HttpError(400, 'Project and BOQ version are required to generate a quotation');
-    }
+    const cleanDisc = parseBoundedNumber(discountAmount, 'discountAmount', { min: 0, max: 1e12, defaultValue: 0 });
+    const cleanDesFee = parseBoundedNumber(designFee, 'designFee', { min: 0, max: 1e12, defaultValue: 0 });
+    const cleanTrnFee = parseBoundedNumber(transportFee, 'transportFee', { min: 0, max: 1e12, defaultValue: 0 });
+    const cleanInsFee = parseBoundedNumber(installationFee, 'installationFee', { min: 0, max: 1e12, defaultValue: 0 });
+    const cleanTaxRate = parseBoundedNumber(taxRate, 'taxRate', { min: 0, max: 100, defaultValue: 7.5 });
 
-    const [projRaw, bItemsRaw, existingCount] = await Promise.all([
+    const [projRaw, verRaw, bItemsRaw, existingCount] = await Promise.all([
       ProjectModel.findOne({ _id: projectId, companyId: u.companyId }).lean(),
+      BoqVersionModel.findOne({ _id: boqVersionId, companyId: u.companyId }).select('_id').lean(),
       BoqItemModel.find({ boqVersionId, companyId: u.companyId }).sort({ sortOrder: 1 }).lean(),
       QuotationModel.countDocuments({ companyId: u.companyId }),
     ]);
 
     const proj = normalizeDoc<any>(projRaw);
     if (!proj) throw new HttpError(404, 'Project not found');
+    if (!verRaw) throw new HttpError(404, 'BOQ version not found');
     const bItems = normalizeDocs<any>(bItemsRaw).filter((bi) => !bi.isSection);
 
     const subtotal = bItems.reduce((s, it) => s.plus(new Decimal(it.totalAmount)), new Decimal(0));
-    const disc = new Decimal(discountAmount || 0);
-    const desFee = new Decimal(designFee || 0);
-    const trnFee = new Decimal(transportFee || 0);
-    const insFee = new Decimal(installationFee || 0);
-    const rate = new Decimal(taxRate || 0);
+    const disc = new Decimal(cleanDisc);
+    const desFee = new Decimal(cleanDesFee);
+    const trnFee = new Decimal(cleanTrnFee);
+    const insFee = new Decimal(cleanInsFee);
+    const rate = new Decimal(cleanTaxRate);
 
     const taxableBase = Decimal.max(new Decimal(0), subtotal.minus(disc).plus(desFee).plus(trnFee).plus(insFee));
     let taxAmt = new Decimal(0);
@@ -150,7 +170,9 @@ quotationsRouter.post(
       grandTotal = taxableBase.plus(taxAmt);
     }
 
-    const qNumber = `QTN-2026-${String(existingCount + 1).padStart(3, '0')}`;
+    const year = new Date().getUTCFullYear();
+    const seq = await nextSequenceNumber(u.companyId, 'QTN', year, existingCount);
+    const qNumber = `QTN-${year}-${String(seq).padStart(3, '0')}`;
     const today = new Date().toISOString().slice(0, 10);
     const validUntil = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 
@@ -422,6 +444,9 @@ quotationsRouter.delete(
       await QuotationModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
     );
     if (!qtn) throw new HttpError(404, 'Quotation not found');
+    if (qtn.status === 'Accepted' && !hasPermission(u.permissions, 'boq.approve', u.roleCode)) {
+      throw new HttpError(403, 'Deleting a contractually accepted quotation requires approval permission.');
+    }
 
     await runInTransaction(async (session) => {
       const opt = sessionOpt(session);

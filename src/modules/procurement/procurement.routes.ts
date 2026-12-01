@@ -17,12 +17,24 @@ import {
   AuditLogModel,
   createDoc,
   insertManyDocs,
+  nextSequenceNumber,
   normalizeDoc,
   normalizeDocs,
 } from '../../db/models.ts';
 import { runInTransaction, sessionOpt } from '../../db/connection.ts';
 import { AuthRequest, requireAuth, requirePermission } from '../../middleware/auth.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
+import { hasPermission } from '../../utils/rbac.ts';
+import {
+  assertEnum,
+  assertIsoDate,
+  optionalIsoDate,
+  optionalString,
+  optionalStringId,
+  parseBoundedNumber,
+  parsePagination,
+  requireStringId,
+} from '../../utils/validation.ts';
 import { isExpensePosted, assertOpenFiscalPeriod, runWithIdempotency } from '../accounting/accounting.helpers.ts';
 
 export const procurementRouter = Router();
@@ -34,8 +46,12 @@ procurementRouter.get(
   requirePermission('expenses.view'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
+    const { limit, skip } = parsePagination(req.query as Record<string, unknown>, {
+      defaultLimit: 250,
+      maxLimit: 500,
+    });
     const [expRaw, projRaw, supRaw, conRaw] = await Promise.all([
-      ExpenseModel.find({ companyId: u.companyId }).sort({ expenseDate: -1, createdAt: -1 }).lean(),
+      ExpenseModel.find({ companyId: u.companyId }).sort({ expenseDate: -1, createdAt: -1 }).skip(skip).limit(limit).lean(),
       ProjectModel.find({ companyId: u.companyId }).select('name').lean(),
       SupplierModel.find({ companyId: u.companyId }).select('name').lean(),
       ContractorModel.find({ companyId: u.companyId }).select('name').lean(),
@@ -81,30 +97,42 @@ procurementRouter.post(
   requirePermission('expenses.create'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const {
-      projectId,
-      categoryName = 'Material Purchase',
-      supplierId,
-      contractorId,
-      invoiceNumber = '',
-      expenseDate,
-      description,
-      amount,
-      vatAmount = 0,
-      paymentMethod = 'Bank Transfer',
-      isCreditPurchase = false,
-      remarks = '',
-    } = req.body;
+    const projectId = optionalStringId(req.body?.projectId, 'projectId');
+    const supplierId = optionalStringId(req.body?.supplierId, 'supplierId');
+    const contractorId = optionalStringId(req.body?.contractorId, 'contractorId');
+    const categoryName = optionalString(req.body?.categoryName, 'categoryName', 100, 'Material Purchase');
+    const invoiceNumber = optionalString(req.body?.invoiceNumber, 'invoiceNumber', 80, '');
+    const expenseDate = assertIsoDate(req.body?.expenseDate, 'expenseDate', true);
+    const description = optionalString(req.body?.description, 'description', 500, '');
+    const paymentMethod = optionalString(req.body?.paymentMethod, 'paymentMethod', 60, 'Bank Transfer');
+    const isCreditPurchase = Boolean(req.body?.isCreditPurchase);
+    const remarks = optionalString(req.body?.remarks, 'remarks', 1000, '');
 
-    if (!description || !amount || Number(amount) <= 0) {
+    const cleanAmount = parseBoundedNumber(req.body?.amount, 'amount', { min: 0.01, max: 1e12 });
+    const cleanVatAmount = parseBoundedNumber(req.body?.vatAmount, 'vatAmount', {
+      min: 0,
+      max: 1e12,
+      defaultValue: 0,
+    });
+    if (!description) {
       throw new HttpError(400, 'Description and positive amount are required');
+    }
+
+    // Verify secondary foreign keys belong to this tenant
+    if (supplierId) {
+      const sup = await SupplierModel.findOne({ _id: supplierId, companyId: u.companyId }).select('_id').lean();
+      if (!sup) throw new HttpError(404, 'Supplier not found');
+    }
+    if (contractorId) {
+      const con = await ContractorModel.findOne({ _id: contractorId, companyId: u.companyId }).select('_id').lean();
+      if (!con) throw new HttpError(404, 'Contractor not found');
     }
 
     if (invoiceNumber && supplierId) {
       const dup = await ExpenseModel.findOne({
         companyId: u.companyId,
         supplierId,
-        invoiceNumber: invoiceNumber.trim(),
+        invoiceNumber,
       })
         .select('_id')
         .lean();
@@ -126,34 +154,36 @@ procurementRouter.post(
       if (!proj) throw new HttpError(404, 'Project not found');
       const projExps = normalizeDocs<any>(projExpsRaw);
       const currentTotal = projExps.reduce((s, e) => s + Number(e.totalAmount), 0);
-      const newTotal = currentTotal + Number(amount) + Number(vatAmount);
+      const newTotal = currentTotal + cleanAmount + cleanVatAmount;
       if (Number(proj.estimatedBudget) > 0 && newTotal > Number(proj.estimatedBudget)) {
         budgetWarning = `Budget Alert: Project cumulative expenses (${newTotal.toFixed(2)}) exceed estimated budget (${Number(proj.estimatedBudget).toFixed(2)}).`;
       }
     }
 
+    const year = new Date().getUTCFullYear();
     const existingCount = await ExpenseModel.countDocuments({ companyId: u.companyId });
-    const expenseCode = `EXP-2026-${String(existingCount + 101).padStart(3, '0')}`;
-    const totalAmt = new Decimal(amount).plus(vatAmount || 0);
+    const seq = await nextSequenceNumber(u.companyId, 'EXP', year, existingCount + 100);
+    const expenseCode = `EXP-${year}-${String(seq).padStart(3, '0')}`;
+    const totalAmt = new Decimal(cleanAmount).plus(cleanVatAmount);
 
     const created = await createDoc<any>(ExpenseModel, {
       companyId: u.companyId,
-      projectId: projectId || null,
+      projectId,
       categoryName,
-      supplierId: supplierId || null,
-      contractorId: contractorId || null,
+      supplierId,
+      contractorId,
       expenseCode,
-      invoiceNumber: String(invoiceNumber).trim(),
-      expenseDate: expenseDate || new Date().toISOString().slice(0, 10),
-      description: String(description).trim(),
-      amount: new Decimal(amount).toFixed(4),
-      vatAmount: new Decimal(vatAmount || 0).toFixed(4),
+      invoiceNumber,
+      expenseDate,
+      description,
+      amount: new Decimal(cleanAmount).toFixed(4),
+      vatAmount: new Decimal(cleanVatAmount).toFixed(4),
       totalAmount: totalAmt.toFixed(4),
       paidAmount: '0',
       paymentMethod: isCreditPurchase ? 'Supplier Credit' : paymentMethod,
       paymentStatus: 'Unpaid',
       approvalStatus: 'Submitted',
-      isCreditPurchase: Boolean(isCreditPurchase),
+      isCreditPurchase,
       remarks,
       enteredBy: u.userId,
     });
@@ -176,7 +206,8 @@ procurementRouter.patch(
   requirePermission('expenses.approve'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const { action, comments = '' } = req.body;
+    const action = assertEnum(req.body?.action, ['Approve', 'Reject', 'Post', 'Pay'] as const, 'action');
+    const comments = optionalString(req.body?.comments, 'comments', 500, '');
     return runWithIdempotency(req, res, u.companyId, `PATCH /expenses/${req.params.id}/workflow:${action}`, async () => {
       const exp = normalizeDoc<any>(
         await ExpenseModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
@@ -328,7 +359,7 @@ procurementRouter.patch(
             );
             if (bank) {
               await BankAccountModel.updateOne(
-                { _id: bank.id },
+                { _id: bank.id, companyId: u.companyId },
                 { $set: { currentBalance: (Number(bank.currentBalance) - remainingAmt).toFixed(4) } },
                 opt
               );
@@ -406,7 +437,7 @@ procurementRouter.patch(
             );
             if (bank) {
               await BankAccountModel.updateOne(
-                { _id: bank.id },
+                { _id: bank.id, companyId: u.companyId },
                 { $set: { currentBalance: (Number(bank.currentBalance) - totalAmt).toFixed(4) } },
                 opt
               );
@@ -511,17 +542,39 @@ procurementRouter.post(
   requirePermission('projects.edit'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const { projectId, supplierId, expectedDate = '', items = [], notes = '' } = req.body;
-    if (!projectId) throw new HttpError(400, 'Project is required');
+    const projectId = requireStringId(req.body?.projectId, 'projectId');
+    const supplierId = optionalStringId(req.body?.supplierId, 'supplierId');
+    const expectedDate = optionalIsoDate(req.body?.expectedDate, 'expectedDate');
+    const notes = optionalString(req.body?.notes, 'notes', 2000, '');
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length > 200) throw new HttpError(400, 'Purchase order cannot exceed 200 line items');
 
-    const [proj, existingCount] = await Promise.all([
+    const [proj, sup, existingCount] = await Promise.all([
       ProjectModel.findOne({ _id: projectId, companyId: u.companyId }).select('_id').lean(),
+      supplierId
+        ? SupplierModel.findOne({ _id: supplierId, companyId: u.companyId }).select('_id').lean()
+        : Promise.resolve(true),
       PurchaseOrderModel.countDocuments({ companyId: u.companyId }),
     ]);
     if (!proj) throw new HttpError(404, 'Project not found');
+    if (supplierId && !sup) throw new HttpError(404, 'Supplier not found');
 
-    const poNumber = `PO-2026-${String(existingCount + 45).padStart(3, '0')}`;
-    const total = items.reduce((s: number, it: any) => s + Number(it.quantity || 1) * Number(it.unitRate || 0), 0);
+    const validatedItems = rawItems.map((it: any, idx: number) => {
+      const qty = parseBoundedNumber(it?.quantity ?? 1, `items[${idx}].quantity`, { min: 0.0001, max: 1e9 });
+      const unitRate = parseBoundedNumber(it?.unitRate ?? 0, `items[${idx}].unitRate`, { min: 0, max: 1e12 });
+      return {
+        description: optionalString(it?.description, `items[${idx}].description`, 300, 'Material Item'),
+        unit: optionalString(it?.unit, `items[${idx}].unit`, 32, 'SFT'),
+        quantity: qty,
+        unitRate,
+        totalAmount: new Decimal(qty).times(unitRate),
+      };
+    });
+
+    const year = new Date().getUTCFullYear();
+    const seq = await nextSequenceNumber(u.companyId, 'PO', year, existingCount + 44);
+    const poNumber = `PO-${year}-${String(seq).padStart(3, '0')}`;
+    const total = validatedItems.reduce((s, it) => s.plus(it.totalAmount), new Decimal(0));
 
     const created = await runInTransaction(async (session) => {
       const po = await createDoc<any>(
@@ -529,7 +582,7 @@ procurementRouter.post(
         {
           companyId: u.companyId,
           projectId,
-          supplierId: supplierId || null,
+          supplierId,
           poNumber,
           poDate: new Date().toISOString().slice(0, 10),
           expectedDate,
@@ -541,17 +594,17 @@ procurementRouter.post(
         session
       );
 
-      if (items.length > 0) {
+      if (validatedItems.length > 0) {
         await insertManyDocs(
           PurchaseOrderItemModel,
-          items.map((it: any) => ({
+          validatedItems.map((it) => ({
             companyId: u.companyId,
             purchaseOrderId: po.id,
-            description: String(it.description || 'Material Item'),
-            unit: String(it.unit || 'SFT'),
-            quantity: String(it.quantity || 1),
-            unitRate: String(it.unitRate || 0),
-            totalAmount: (Number(it.quantity || 1) * Number(it.unitRate || 0)).toFixed(4),
+            description: it.description,
+            unit: it.unit,
+            quantity: String(it.quantity),
+            unitRate: String(it.unitRate),
+            totalAmount: it.totalAmount.toFixed(4),
           })),
           session
         );
@@ -608,6 +661,18 @@ procurementRouter.delete(
     );
     if (!exp) throw new HttpError(404, 'Expense not found');
 
+    const isFinalized =
+      isExpensePosted(exp) || exp.approvalStatus === 'Approved' || Number(exp.paidAmount || 0) > 0;
+    if (isFinalized && !hasPermission(u.permissions, 'expenses.approve', u.roleCode)) {
+      throw new HttpError(
+        403,
+        'Deleting an approved, posted, or paid expense requires expense approval permission.'
+      );
+    }
+    if (isExpensePosted(exp)) {
+      await assertOpenFiscalPeriod(u.companyId, exp.expenseDate);
+    }
+
     await runInTransaction(async (session) => {
       const opt = sessionOpt(session);
       const [allocRaw, jeRaw] = await Promise.all([
@@ -639,7 +704,7 @@ procurementRouter.delete(
         );
         if (bank) {
           await BankAccountModel.updateOne(
-            { _id: bank.id },
+            { _id: bank.id, companyId: u.companyId },
             { $set: { currentBalance: (Number(bank.currentBalance) + directPaid).toFixed(4) } },
             opt
           );

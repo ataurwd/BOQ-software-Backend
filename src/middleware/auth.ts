@@ -1,20 +1,29 @@
 import crypto from 'crypto';
+import { promisify } from 'util';
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
-import { env } from '../config/env.ts';
+import { env, normalizeOrigin } from '../config/env.ts';
 import { CacheKeys, warmCache } from '../lib/cache.ts';
-import { adminAuth } from '../lib/firebase-admin.ts';
 import {
   UserModel,
   CompanyMembershipModel,
   CompanyModel,
   RoleModel,
+  SessionModel,
   normalizeDoc,
 } from '../db/models.ts';
 import { hasPermission, parseRolePermissions } from '../utils/rbac.ts';
 
+const scryptAsync = promisify(crypto.scrypt);
+
 const ROLE_CACHE_TTL_MS = 120_000;
-const AUTH_CTX_CACHE_TTL_MS = 60_000;
+// Short 5-second read cache to minimize stale cross-isolate auth while preserving <80ms latency;
+// all mutating requests (POST/PUT/PATCH/DELETE) bypass cache and verify tokenVersion + session directly.
+const AUTH_CTX_CACHE_TTL_MS = 5_000;
+
+export const SESSION_COOKIE_NAME = 'boqwiz_session';
+export const REFRESH_COOKIE_NAME = 'boqwiz_refresh';
+export const CSRF_COOKIE_NAME = 'boqwiz_csrf';
 
 export interface JwtClaims {
   sub: string;
@@ -26,6 +35,10 @@ export interface JwtClaims {
   companyName?: string;
   roleCode: string;
   isDemo: boolean;
+  sid?: string;
+  tv?: number;
+  mtv?: number;
+  purpose?: 'access' | '2fa_challenge';
   iat?: number;
   exp?: number;
 }
@@ -40,6 +53,9 @@ export interface AuthUserContext {
   roleCode: string;
   permissions: string[];
   isDemo: boolean;
+  sessionId?: string;
+  userTokenVersion: number;
+  membershipTokenVersion: number;
 }
 
 export interface AuthRequest extends Request {
@@ -52,21 +68,46 @@ export function hashPassword(password: string): string {
   return `${salt}:${hash}`;
 }
 
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  return `${salt}:${derived.toString('hex')}`;
+}
+
+function safeTimingEqualHex(candidateHex: string, originalHex: string): boolean {
+  if (!candidateHex || !originalHex) return false;
+  if (!/^[a-f0-9]+$/i.test(originalHex) || originalHex.length % 2 !== 0) return false;
+  const candBuf = Buffer.from(candidateHex, 'hex');
+  const origBuf = Buffer.from(originalHex, 'hex');
+  if (candBuf.length === 0 || candBuf.length !== origBuf.length) return false;
+  return crypto.timingSafeEqual(candBuf, origBuf);
+}
+
 export function verifyPassword(password: string, storedHash: string): boolean {
   if (!storedHash || !storedHash.includes(':')) return false;
   const [salt, original] = storedHash.split(':');
+  if (!salt || !original) return false;
   const candidate = crypto.scryptSync(password, salt, 64).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(candidate, 'hex'), Buffer.from(original, 'hex'));
+  return safeTimingEqualHex(candidate, original);
 }
 
-/** Issues a standard HS256 JWT token carrying identity and workspace claims. */
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (!storedHash || !storedHash.includes(':')) return false;
+  const [salt, original] = storedHash.split(':');
+  if (!salt || !original) return false;
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  return safeTimingEqualHex(derived.toString('hex'), original);
+}
+
+/** Issues a standard short-lived HS256 JWT carrying identity, workspace, session, and revocation claims. */
 export function signJwtToken(
   payload: Omit<JwtClaims, 'sub' | 'iat' | 'exp'>,
-  ttlSeconds = env.jwtExpiresInSeconds
+  ttlSeconds = env.jwtAccessExpiresInSeconds
 ): string {
   return jwt.sign(
     {
       ...payload,
+      purpose: payload.purpose || 'access',
       sub: payload.userId,
     },
     env.jwtSecret,
@@ -79,7 +120,42 @@ export function signJwtToken(
   );
 }
 
-/** Verifies and decodes an HS256 JWT token cleanly without network calls. */
+/** Issues a short-lived 5-minute pre-authentication token bound to a specific user for TOTP verification. */
+export function sign2FaChallengeToken(userId: string, rememberMe: boolean): string {
+  return jwt.sign(
+    {
+      sub: userId,
+      userId,
+      purpose: '2fa_challenge',
+      rememberMe,
+    },
+    env.jwtSecret,
+    {
+      algorithm: 'HS256',
+      expiresIn: 300,
+      issuer: env.jwtIssuer,
+      audience: env.jwtAudience,
+    }
+  );
+}
+
+export function verify2FaChallengeToken(token: string): { userId: string; rememberMe: boolean } | null {
+  try {
+    const decoded = jwt.verify(token, env.jwtSecret, {
+      algorithms: ['HS256'],
+      issuer: env.jwtIssuer,
+      audience: env.jwtAudience,
+    }) as jwt.JwtPayload & { userId?: string; purpose?: string; rememberMe?: boolean };
+    if (decoded.purpose !== '2fa_challenge') return null;
+    const userId = decoded.userId || decoded.sub;
+    if (!userId) return null;
+    return { userId, rememberMe: decoded.rememberMe !== false };
+  } catch {
+    return null;
+  }
+}
+
+/** Verifies and decodes an HS256 access JWT token cleanly without network calls. */
 export function verifyJwtToken(token: string): JwtClaims | null {
   try {
     const decoded = jwt.verify(token, env.jwtSecret, {
@@ -87,6 +163,7 @@ export function verifyJwtToken(token: string): JwtClaims | null {
       issuer: env.jwtIssuer,
       audience: env.jwtAudience,
     }) as jwt.JwtPayload & JwtClaims;
+    if (decoded.purpose && decoded.purpose !== 'access') return null;
     const userId = decoded.userId || decoded.sub;
     if (!userId || !decoded.companyId) return null;
     return {
@@ -116,35 +193,48 @@ export async function getCachedRoleInfo(
   });
 }
 
-export async function loadAuthContext(userId: string, companyId: string): Promise<AuthUserContext | null> {
-  return warmCache.getOrSet(CacheKeys.authContext(userId, companyId), AUTH_CTX_CACHE_TTL_MS, async () => {
-    const [userRaw, memRaw, companyRaw] = await Promise.all([
-      UserModel.findById(userId).select('uid email fullName isActive').lean(),
-      CompanyMembershipModel.findOne({ userId, companyId }).select('roleCode status').lean(),
-      CompanyModel.findById(companyId).select('name isDemo').lean(),
-    ]);
+async function fetchAuthContextFromDb(userId: string, companyId: string): Promise<AuthUserContext | null> {
+  const [userRaw, memRaw, companyRaw] = await Promise.all([
+    UserModel.findById(userId).select('uid email fullName isActive tokenVersion').lean(),
+    CompanyMembershipModel.findOne({ userId, companyId }).select('roleCode status tokenVersion').lean(),
+    CompanyModel.findById(companyId).select('name isDemo').lean(),
+  ]);
 
-    const userRow = normalizeDoc<any>(userRaw);
-    const membership = normalizeDoc<any>(memRaw);
-    const company = normalizeDoc<any>(companyRaw);
+  const userRow = normalizeDoc<any>(userRaw);
+  const membership = normalizeDoc<any>(memRaw);
+  const company = normalizeDoc<any>(companyRaw);
 
-    if (!userRow || !userRow.isActive || !membership || membership.status !== 'active' || !company) {
-      return null;
-    }
+  if (!userRow || !userRow.isActive || !membership || membership.status !== 'active' || !company) {
+    return null;
+  }
 
-    const roleInfo = await getCachedRoleInfo(membership.roleCode);
-    return {
-      userId: userRow.id,
-      uid: userRow.uid,
-      email: userRow.email,
-      fullName: userRow.fullName,
-      companyId: company.id,
-      companyName: company.name,
-      roleCode: membership.roleCode,
-      permissions: roleInfo.permissions,
-      isDemo: Boolean(company.isDemo),
-    };
-  });
+  const roleInfo = await getCachedRoleInfo(membership.roleCode);
+  return {
+    userId: userRow.id,
+    uid: userRow.uid,
+    email: userRow.email,
+    fullName: userRow.fullName,
+    companyId: company.id,
+    companyName: company.name,
+    roleCode: membership.roleCode,
+    permissions: roleInfo.permissions,
+    isDemo: Boolean(company.isDemo),
+    userTokenVersion: Number(userRow.tokenVersion || 1),
+    membershipTokenVersion: Number(membership.tokenVersion || 1),
+  };
+}
+
+export async function loadAuthContext(
+  userId: string,
+  companyId: string,
+  options?: { bypassCache?: boolean }
+): Promise<AuthUserContext | null> {
+  if (options?.bypassCache) {
+    return fetchAuthContextFromDb(userId, companyId);
+  }
+  return warmCache.getOrSet(CacheKeys.authContext(userId, companyId), AUTH_CTX_CACHE_TTL_MS, () =>
+    fetchAuthContextFromDb(userId, companyId)
+  );
 }
 
 export function parseCookie(req: Request, name: string): string | null {
@@ -156,7 +246,11 @@ export function parseCookie(req: Request, name: string): string | null {
     if (idx === -1) continue;
     const k = c.slice(0, idx).trim();
     if (k === name) {
-      return decodeURIComponent(c.slice(idx + 1).trim());
+      try {
+        return decodeURIComponent(c.slice(idx + 1).trim());
+      } catch {
+        return c.slice(idx + 1).trim();
+      }
     }
   }
   return null;
@@ -167,45 +261,164 @@ function isSecureContext(req?: Request): boolean {
   return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https' || env.isProduction);
 }
 
-export function setSessionCookie(res: Response, token: string, rememberMe = true, req?: Request) {
-  const maxAge = rememberMe ? env.jwtExpiresInSeconds : 60 * 60 * 8;
-  const secure = isSecureContext(req);
+function cookieSameSiteAttributes(secure: boolean): string[] {
+  if (env.cookieSameSite === 'none' && secure) {
+    return ['Secure', 'SameSite=None', 'Partitioned'];
+  }
+  const sameSite = env.cookieSameSite === 'strict' ? 'SameSite=Strict' : 'SameSite=Lax';
+  return secure ? ['Secure', sameSite] : [sameSite];
+}
+
+function formatCookie(
+  name: string,
+  value: string,
+  options: { path: string; maxAge: number; httpOnly: boolean; secure: boolean }
+): string {
   const parts = [
-    `boqwiz_session=${encodeURIComponent(token)}`,
-    'Path=/',
-    'HttpOnly',
-    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
-    `Max-Age=${maxAge}`,
+    `${name}=${encodeURIComponent(value)}`,
+    `Path=${options.path}`,
+    ...(env.cookieDomain ? [`Domain=${env.cookieDomain}`] : []),
+    ...(options.httpOnly ? ['HttpOnly'] : []),
+    ...cookieSameSiteAttributes(options.secure),
+    `Max-Age=${options.maxAge}`,
   ];
-  res.setHeader('Set-Cookie', parts.join('; '));
+  return parts.join('; ');
+}
+
+export function generateCsrfToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+export function setAuthCookies(
+  res: Response,
+  tokens: {
+    accessToken: string;
+    refreshToken?: string;
+    csrfToken: string;
+    rememberMe?: boolean;
+  },
+  req?: Request
+) {
+  const secure = isSecureContext(req);
+  const rememberMe = tokens.rememberMe !== false;
+  const refreshMaxAge = rememberMe ? env.jwtRefreshExpiresInSeconds : 60 * 60 * 8;
+
+  const cookies = [
+    formatCookie(SESSION_COOKIE_NAME, tokens.accessToken, {
+      path: '/',
+      maxAge: env.jwtAccessExpiresInSeconds,
+      httpOnly: true,
+      secure,
+    }),
+    formatCookie(CSRF_COOKIE_NAME, tokens.csrfToken, {
+      path: '/',
+      maxAge: refreshMaxAge,
+      httpOnly: true,
+      secure,
+    }),
+  ];
+
+  if (tokens.refreshToken) {
+    cookies.push(
+      formatCookie(REFRESH_COOKIE_NAME, tokens.refreshToken, {
+        path: '/api',
+        maxAge: refreshMaxAge,
+        httpOnly: true,
+        secure,
+      })
+    );
+  }
+
+  res.setHeader('Set-Cookie', cookies);
+}
+
+export function setSessionCookie(res: Response, token: string, rememberMe = true, req?: Request) {
+  setAuthCookies(res, { accessToken: token, csrfToken: generateCsrfToken(), rememberMe }, req);
 }
 
 export function clearSessionCookie(res: Response, req?: Request) {
   const secure = isSecureContext(req);
-  const parts = [
-    'boqwiz_session=',
-    'Path=/',
-    'HttpOnly',
-    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
-    'Max-Age=0',
-  ];
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.setHeader('Set-Cookie', [
+    formatCookie(SESSION_COOKIE_NAME, '', { path: '/', maxAge: 0, httpOnly: true, secure }),
+    formatCookie(REFRESH_COOKIE_NAME, '', { path: '/api', maxAge: 0, httpOnly: true, secure }),
+    formatCookie(CSRF_COOKIE_NAME, '', { path: '/', maxAge: 0, httpOnly: true, secure }),
+  ]);
+  if (secure) {
+    res.setHeader('Clear-Site-Data', '"cookies", "storage"');
+  }
 }
 
-function verifyCsrfForCookieAuth(req: Request): boolean {
-  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return true;
-  if (req.headers['x-requested-with'] === 'BOQWIZ') return true;
-  const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
-  if (origin && host) {
+function getStrictAllowedOrigins(): Set<string> {
+  const list = [...env.corsOrigins];
+  if (!env.isProduction) {
+    list.push(
+      'http://localhost:5173',
+      'http://localhost:3000',
+      'http://127.0.0.1:5173',
+      'http://127.0.0.1:3000'
+    );
+  }
+  return new Set(list.map((o) => normalizeOrigin(o)).filter((o): o is string => Boolean(o)));
+}
+
+export function isAllowedRequestOrigin(req: Request): boolean {
+  const originHeader = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+  const allowedOrigins = getStrictAllowedOrigins();
+
+  if (originHeader) {
+    const normalized = normalizeOrigin(originHeader);
+    if (!normalized) return false;
+    if (allowedOrigins.has(normalized)) return true;
     try {
-      const parsed = new URL(origin);
-      return parsed.host === host;
+      const parsed = new URL(normalized);
+      if (host && parsed.host === host) return true;
     } catch {
       return false;
     }
+    return false;
   }
-  return false;
+
+  // Fallback check on Referer if Origin was omitted
+  const referer = req.headers.referer;
+  if (referer) {
+    const normalized = normalizeOrigin(referer);
+    if (!normalized) return false;
+    if (allowedOrigins.has(normalized)) return true;
+    try {
+      const parsed = new URL(normalized);
+      if (host && parsed.host === host) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  // Reject cross-site Fetch Metadata requests lacking an allowlisted Origin
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite === 'cross-site') return false;
+
+  return true;
+}
+
+export function verifyCsrfForCookieAuth(req: Request): boolean {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return true;
+
+  // 1. Custom header requirement prevents simple form/CORS CSRF
+  if (req.headers['x-requested-with'] !== 'BOQWIZ') return false;
+
+  // 2. Strict Origin / Referer verification
+  if (!isAllowedRequestOrigin(req)) return false;
+
+  // 3. Cryptographic double-submit CSRF token verification (HttpOnly cookie vs header)
+  const csrfCookie = parseCookie(req, CSRF_COOKIE_NAME);
+  const csrfHeader = typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'].trim() : '';
+  if (!csrfCookie || !csrfHeader) return false;
+
+  const cookieBuf = Buffer.from(csrfCookie, 'utf8');
+  const headerBuf = Buffer.from(csrfHeader, 'utf8');
+  if (cookieBuf.length !== headerBuf.length) return false;
+  return crypto.timingSafeEqual(cookieBuf, headerBuf);
 }
 
 export const requireAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
@@ -217,7 +430,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
     if (authHeader && authHeader.startsWith('Bearer ')) {
       bearerToken = authHeader.slice(7).trim();
     } else {
-      const cookieToken = parseCookie(req, 'boqwiz_session');
+      const cookieToken = parseCookie(req, SESSION_COOKIE_NAME);
       if (cookieToken) {
         bearerToken = cookieToken;
         usedCookie = true;
@@ -229,96 +442,54 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
     }
 
     if (usedCookie && !verifyCsrfForCookieAuth(req)) {
-      return res.status(403).json({ error: 'Cross-site request rejected' });
+      return res.status(403).json({ error: 'Cross-site request rejected (CSRF validation failed)' });
     }
 
-    // 1. Standard HS256 JWT verification + warm-cached workspace context
     const jwtClaims = verifyJwtToken(bearerToken);
-    if (jwtClaims) {
-      const requestedCompanyId = (req.headers['x-company-id'] as string) || jwtClaims.companyId;
-      const authCtx = await loadAuthContext(jwtClaims.userId, requestedCompanyId);
-      if (!authCtx) {
-        return res.status(403).json({ error: 'Access denied for this company workspace' });
-      }
-      req.authUser = authCtx;
-      return next();
+    if (!jwtClaims) {
+      return res.status(401).json({ error: 'Session expired or invalid credentials' });
     }
 
-    // Reject expired/invalid self-signed JWTs quickly before hitting Firebase
-    if (bearerToken.split('.').length === 3 && bearerToken.startsWith('eyJ')) {
-      try {
-        const unverified = jwt.decode(bearerToken) as jwt.JwtPayload | null;
-        if (unverified?.iss === env.jwtIssuer) {
-          return res.status(401).json({ error: 'JWT token expired or invalid' });
-        }
-      } catch {
-        // Fall through to Firebase verifier if not a BOQ WIZ JWT
-      }
-    }
+    const rawCompanyHeader = req.headers['x-company-id'];
+    const requestedCompanyId =
+      typeof rawCompanyHeader === 'string' && rawCompanyHeader.trim() && !rawCompanyHeader.trim().startsWith('$')
+        ? rawCompanyHeader.trim()
+        : jwtClaims.companyId;
 
-    // 2. Fallback: Verify Firebase ID token
-    const decoded = await adminAuth.verifyIdToken(bearerToken);
-    const email = decoded.email || `${decoded.uid}@firebase.user`;
-    const fullName = decoded.name || email.split('@')[0];
-
-    const upsertedDoc = await UserModel.findOneAndUpdate(
-      { uid: decoded.uid },
-      {
-        $set: {
-          email,
-          lastLoginAt: new Date(),
-          updatedAt: new Date(),
-        },
-        $setOnInsert: {
-          _id: crypto.randomUUID(),
-          uid: decoded.uid,
-          username: email.split('@')[0],
-          fullName,
-          emailVerified: Boolean(decoded.email_verified),
-          isActive: true,
-        },
-      },
-      { upsert: true, new: true }
-    ).lean();
-
-    const upsertedUser = normalizeDoc<any>(upsertedDoc)!;
-
-    const memDocs = normalizeDoc<any>(
-      await CompanyMembershipModel.findOne({ userId: upsertedUser.id, status: 'active' }).lean()
-    );
-
-    let companyId = memDocs?.companyId;
-    if (!companyId) {
-      const demoCompany = normalizeDoc<any>(await CompanyModel.findOne({ isDemo: true }).lean());
-      if (!demoCompany) {
-        return res.status(403).json({ error: 'No active company workspace found for user' });
-      }
-      await CompanyMembershipModel.updateOne(
-        { companyId: demoCompany.id, userId: upsertedUser.id },
-        {
-          $setOnInsert: {
-            _id: crypto.randomUUID(),
-            companyId: demoCompany.id,
-            userId: upsertedUser.id,
-            roleCode: 'owner',
-            department: 'Executive',
-            status: 'active',
-          },
-        },
-        { upsert: true }
-      );
-      companyId = demoCompany.id;
-      warmCache.invalidate(CacheKeys.authContext(upsertedUser.id, companyId));
-    }
-
-    const authCtx = await loadAuthContext(upsertedUser.id, companyId);
+    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    const authCtx = await loadAuthContext(jwtClaims.userId, requestedCompanyId, {
+      bypassCache: isMutation,
+    });
     if (!authCtx) {
       return res.status(403).json({ error: 'Access denied for this company workspace' });
     }
-    req.authUser = authCtx;
+
+    // Reject revoked tokens immediately when user or membership tokenVersion was incremented
+    if (typeof jwtClaims.tv === 'number' && jwtClaims.tv !== authCtx.userTokenVersion) {
+      return res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
+    }
+    if (typeof jwtClaims.mtv === 'number' && jwtClaims.mtv !== authCtx.membershipTokenVersion) {
+      return res.status(401).json({ error: 'Workspace access updated. Please sign in again.' });
+    }
+
+    // On mutations, verify the backing revocable session has not been logged out / revoked
+    if (isMutation && jwtClaims.sid) {
+      const sess = (await SessionModel.findById(jwtClaims.sid).select('revokedAt expiresAt').lean()) as {
+        revokedAt?: Date | null;
+        expiresAt?: Date | null;
+      } | null;
+      if (!sess || sess.revokedAt || (sess.expiresAt && new Date(sess.expiresAt) < new Date())) {
+        return res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
+      }
+    }
+
+    req.authUser = {
+      ...authCtx,
+      sessionId: jwtClaims.sid,
+    };
     return next();
-  } catch (err) {
-    console.error('Authentication check failed:', err);
+  } catch (err: any) {
+    console.error('[BOQ WIZ] Auth middleware error:', err?.message || 'unknown');
     return res.status(401).json({ error: 'Unauthorized: Invalid or expired credentials' });
   }
 };

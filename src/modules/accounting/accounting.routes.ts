@@ -23,6 +23,7 @@ import {
   AuditLogModel,
   createDoc,
   insertManyDocs,
+  nextSequenceNumber,
   normalizeDoc,
   normalizeDocs,
 } from '../../db/models.ts';
@@ -35,6 +36,16 @@ import {
   validatePaymentAllocation,
 } from '../../utils/accounting.ts';
 import { hasPermission } from '../../utils/rbac.ts';
+import {
+  assertEnum,
+  assertIsoDate,
+  optionalIsoDate,
+  optionalString,
+  optionalStringId,
+  parseBoundedNumber,
+  parsePagination,
+  requireStringId,
+} from '../../utils/validation.ts';
 import { isExpensePosted, assertOpenFiscalPeriod, runWithIdempotency } from './accounting.helpers.ts';
 
 export const accountingRouter = Router();
@@ -237,10 +248,10 @@ accountingRouter.get(
         cashAndBankBalance: canSeeFinancials ? cashAndBankBalance : null,
       },
       charts: {
-        monthlySeries,
-        projectComparison,
-        expenseByCategory,
-        paymentStatusBreakdown,
+        monthlySeries: canSeeFinancials ? monthlySeries : [],
+        projectComparison: canSeeFinancials ? projectComparison : [],
+        expenseByCategory: canSeeFinancials ? expenseByCategory : [],
+        paymentStatusBreakdown: canSeeFinancials ? paymentStatusBreakdown : [],
         projectStatusBreakdown,
       },
       filterOptions: {
@@ -257,8 +268,12 @@ accountingRouter.get(
   requirePermission('invoices.view'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
+    const { limit, skip } = parsePagination(req.query as Record<string, unknown>, {
+      defaultLimit: 250,
+      maxLimit: 500,
+    });
     const [invRaw, projRaw, cliRaw] = await Promise.all([
-      InvoiceModel.find({ companyId: u.companyId }).sort({ invoiceDate: -1 }).lean(),
+      InvoiceModel.find({ companyId: u.companyId }).sort({ invoiceDate: -1 }).skip(skip).limit(limit).lean(),
       ProjectModel.find({ companyId: u.companyId }).select('name').lean(),
       ClientModel.find({ companyId: u.companyId }).select('name').lean(),
     ]);
@@ -296,20 +311,21 @@ accountingRouter.post(
   requirePermission('invoices.manage'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const {
-      projectId,
-      invoiceType = 'Progress Payment',
-      invoiceDate,
-      dueDate,
-      subtotal,
-      taxRate = 7.5,
-      retentionAmount = 0,
-      notes = '',
-    } = req.body;
-    if (!projectId || !subtotal || Number(subtotal) <= 0) {
-      throw new HttpError(400, 'Project and positive subtotal are required');
-    }
-    const resolvedDate = invoiceDate || new Date().toISOString().slice(0, 10);
+    const projectId = requireStringId(req.body?.projectId, 'projectId');
+    const invoiceType = optionalString(req.body?.invoiceType, 'invoiceType', 80, 'Progress Payment');
+    const resolvedDate = assertIsoDate(req.body?.invoiceDate, 'invoiceDate', true);
+    const resolvedDueDate =
+      optionalIsoDate(req.body?.dueDate, 'dueDate') ||
+      new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+    const cleanSubtotal = parseBoundedNumber(req.body?.subtotal, 'subtotal', { min: 0.01, max: 1e12 });
+    const cleanTaxRate = parseBoundedNumber(req.body?.taxRate, 'taxRate', { min: 0, max: 100, defaultValue: 7.5 });
+    const cleanRetention = parseBoundedNumber(req.body?.retentionAmount, 'retentionAmount', {
+      min: 0,
+      max: cleanSubtotal,
+      defaultValue: 0,
+    });
+    const notes = optionalString(req.body?.notes, 'notes', 2000, '');
+
     await assertOpenFiscalPeriod(u.companyId, resolvedDate);
 
     return runWithIdempotency(req, res, u.companyId, 'POST /invoices', async () => {
@@ -320,11 +336,17 @@ accountingRouter.post(
       const proj = normalizeDoc<any>(projRaw);
       if (!proj) return { status: 404, body: { error: 'Project not found' } };
 
-      const sub = new Decimal(subtotal);
-      const tax = sub.times(new Decimal(taxRate || 0)).div(100).toDecimalPlaces(2);
-      const ret = new Decimal(retentionAmount || 0);
+      const sub = new Decimal(cleanSubtotal);
+      const tax = sub.times(new Decimal(cleanTaxRate)).div(100).toDecimalPlaces(2);
+      const ret = new Decimal(cleanRetention);
       const total = sub.plus(tax).minus(ret).toDecimalPlaces(2);
-      const invNum = `INV-2026-${String(existingCount + 11).padStart(3, '0')}`;
+      if (total.lte(0)) {
+        return { status: 400, body: { error: 'Invoice total amount must be greater than zero.' } };
+      }
+
+      const year = new Date().getUTCFullYear();
+      const seq = await nextSequenceNumber(u.companyId, 'INV', year, existingCount + 10);
+      const invNum = `INV-${year}-${String(seq).padStart(3, '0')}`;
 
       const created = await runInTransaction(async (session) => {
         const opt = sessionOpt(session);
@@ -337,7 +359,7 @@ accountingRouter.post(
             invoiceNumber: invNum,
             invoiceType,
             invoiceDate: resolvedDate,
-            dueDate: dueDate || new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
+            dueDate: resolvedDueDate,
             subtotal: sub.toFixed(4),
             taxAmount: tax.toFixed(4),
             retentionAmount: ret.toFixed(4),
@@ -370,6 +392,8 @@ accountingRouter.post(
         const vatAcc = byCode['2200'];
 
         if (arAcc && revAcc) {
+          const creditVat = tax.gt(0) && Boolean(vatAcc);
+          const revCredit = creditVat ? sub.minus(ret) : total;
           const je = await createDoc<any>(
             JournalEntryModel,
             {
@@ -406,10 +430,10 @@ accountingRouter.post(
               projectId,
               description: `Recognized revenue — ${invNum}`,
               debit: '0',
-              credit: sub.minus(ret).toFixed(4),
+              credit: revCredit.toFixed(4),
             },
           ];
-          if (tax.gt(0) && vatAcc) {
+          if (creditVat) {
             lines.push({
               companyId: u.companyId,
               journalEntryId: je.id,
@@ -470,27 +494,36 @@ accountingRouter.post(
   requirePermission('invoices.manage'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const { invoiceId, projectId, creditDate, amount, reason = 'Scope reduction / client credit' } = req.body;
-    const amt = Number(amount);
-    if (!amt || amt <= 0) throw new HttpError(400, 'Positive credit note amount is required');
-    const resolvedDate = creditDate || new Date().toISOString().slice(0, 10);
+    const invoiceId = optionalStringId(req.body?.invoiceId, 'invoiceId');
+    const projectId = optionalStringId(req.body?.projectId, 'projectId');
+    const amt = parseBoundedNumber(req.body?.amount, 'amount', { min: 0.01, max: 1e12 });
+    const reason = optionalString(req.body?.reason, 'reason', 500, 'Scope reduction / client credit');
+    const resolvedDate = assertIsoDate(req.body?.creditDate, 'creditDate', true);
     await assertOpenFiscalPeriod(u.companyId, resolvedDate);
 
     return runWithIdempotency(req, res, u.companyId, 'POST /credit-notes', async () => {
-      let targetProjectId = projectId || null;
+      let targetProjectId = projectId;
       let targetClientId: string | null = null;
       let targetInvoice: any = null;
 
       if (invoiceId) {
-        const inv = normalizeDoc<any>(
-          await InvoiceModel.findOne({ _id: invoiceId, companyId: u.companyId }).lean()
-        );
+        const [invRaw, existingCnsRaw] = await Promise.all([
+          InvoiceModel.findOne({ _id: invoiceId, companyId: u.companyId }).lean(),
+          CreditNoteModel.find({ invoiceId, companyId: u.companyId }).select('amount').lean(),
+        ]);
+        const inv = normalizeDoc<any>(invRaw);
         if (!inv) return { status: 404, body: { error: 'Referenced invoice not found' } };
         targetInvoice = inv;
         targetProjectId = inv.projectId;
         targetClientId = inv.clientId;
-        if (amt > Number(inv.totalAmount) + 0.01) {
-          return { status: 400, body: { error: 'Credit note amount exceeds invoice total.' } };
+        const alreadyCredited = existingCnsRaw.reduce((s, c: any) => s + Number(c.amount || 0), 0);
+        if (alreadyCredited + amt > Number(inv.totalAmount) + 0.01) {
+          return {
+            status: 400,
+            body: {
+              error: `Cumulative credit notes (${(alreadyCredited + amt).toFixed(2)}) exceed invoice total (${Number(inv.totalAmount).toFixed(2)}).`,
+            },
+          };
         }
       } else if (targetProjectId) {
         const proj = normalizeDoc<any>(
@@ -500,8 +533,10 @@ accountingRouter.post(
         targetClientId = proj.clientId;
       }
 
+      const year = new Date().getUTCFullYear();
       const existingCount = await CreditNoteModel.countDocuments({ companyId: u.companyId });
-      const cnNumber = `CN-2026-${String(existingCount + 1).padStart(3, '0')}`;
+      const seq = await nextSequenceNumber(u.companyId, 'CN', year, existingCount);
+      const cnNumber = `CN-${year}-${String(seq).padStart(3, '0')}`;
 
       const created = await runInTransaction(async (session) => {
         const opt = sessionOpt(session);
@@ -601,9 +636,22 @@ accountingRouter.get(
   requirePermission('invoices.view'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const [payRaw, allocRaw, projRaw, cliRaw, supRaw] = await Promise.all([
-      PaymentModel.find({ companyId: u.companyId }).sort({ paymentDate: -1 }).lean(),
-      PaymentAllocationModel.find({ companyId: u.companyId }).select('paymentId allocatedAmount').lean(),
+    const { limit, skip } = parsePagination(req.query as Record<string, unknown>, {
+      defaultLimit: 250,
+      maxLimit: 500,
+    });
+    const payRaw = await PaymentModel.find({ companyId: u.companyId })
+      .sort({ paymentDate: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
+    const payIds = payRaw.map((p: any) => String(p._id));
+    const [allocRaw, projRaw, cliRaw, supRaw] = await Promise.all([
+      payIds.length > 0
+        ? PaymentAllocationModel.find({ companyId: u.companyId, paymentId: { $in: payIds } })
+            .select('paymentId allocatedAmount')
+            .lean()
+        : Promise.resolve([]),
       ProjectModel.find({ companyId: u.companyId }).select('name').lean(),
       ClientModel.find({ companyId: u.companyId }).select('name').lean(),
       SupplierModel.find({ companyId: u.companyId }).select('name').lean(),
@@ -652,24 +700,34 @@ accountingRouter.post(
   requirePermission('payments.manage'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const {
-      projectId,
-      invoiceId,
-      expenseId,
-      paymentDirection = 'Inbound',
-      paymentType = 'Progress Payment',
-      paymentDate,
-      amount,
-      paymentMethod = 'Bank Transfer',
-      referenceNumber = '',
-      bankAccountId,
-      isAdvance = false,
-      notes = '',
-    } = req.body;
+    const projectId = optionalStringId(req.body?.projectId, 'projectId');
+    const invoiceId = optionalStringId(req.body?.invoiceId, 'invoiceId');
+    const expenseId = optionalStringId(req.body?.expenseId, 'expenseId');
+    const bankAccountId = optionalStringId(req.body?.bankAccountId, 'bankAccountId');
+    const paymentDirection = assertEnum(
+      req.body?.paymentDirection,
+      ['Inbound', 'Outbound'] as const,
+      'paymentDirection',
+      'Inbound'
+    );
+    const paymentType = optionalString(req.body?.paymentType, 'paymentType', 80, 'Progress Payment');
+    const paymentMethod = optionalString(req.body?.paymentMethod, 'paymentMethod', 60, 'Bank Transfer');
+    const referenceNumber = optionalString(req.body?.referenceNumber, 'referenceNumber', 100, '');
+    const isAdvance = Boolean(req.body?.isAdvance);
+    const notes = optionalString(req.body?.notes, 'notes', 2000, '');
 
-    const amt = Number(amount);
-    if (!amt || amt <= 0) throw new HttpError(400, 'Positive payment amount is required');
-    const resolvedDate = paymentDate || new Date().toISOString().slice(0, 10);
+    if (invoiceId && expenseId) {
+      throw new HttpError(400, 'A single payment cannot target both a client invoice and an expense bill.');
+    }
+    if (invoiceId && paymentDirection !== 'Inbound') {
+      throw new HttpError(400, 'Client invoice settlements must use Inbound paymentDirection.');
+    }
+    if (expenseId && paymentDirection !== 'Outbound') {
+      throw new HttpError(400, 'Supplier/expense settlements must use Outbound paymentDirection.');
+    }
+
+    const amt = parseBoundedNumber(req.body?.amount, 'amount', { min: 0.01, max: 1e12 });
+    const resolvedDate = assertIsoDate(req.body?.paymentDate, 'paymentDate', true);
     await assertOpenFiscalPeriod(u.companyId, resolvedDate);
 
     return runWithIdempotency(req, res, u.companyId, 'POST /payments', async () => {
@@ -678,9 +736,11 @@ accountingRouter.post(
         if (!proj) return { status: 404, body: { error: 'Project not found' } };
       }
 
+      const year = new Date().getUTCFullYear();
       const existingCount = await PaymentModel.countDocuments({ companyId: u.companyId });
       const prefix = paymentDirection === 'Inbound' ? 'RCP' : 'PAY';
-      const payNum = `${prefix}-2026-${String(existingCount + 30).padStart(3, '0')}`;
+      const seq = await nextSequenceNumber(u.companyId, prefix, year, existingCount + 29);
+      const payNum = `${prefix}-${year}-${String(seq).padStart(3, '0')}`;
 
       const created = await runInTransaction(async (session) => {
         const opt = sessionOpt(session);
@@ -774,7 +834,7 @@ accountingRouter.post(
         if (targetBank) {
           const delta = paymentDirection === 'Inbound' ? amt : -amt;
           await BankAccountModel.updateOne(
-            { _id: targetBank.id },
+            { _id: targetBank.id, companyId: u.companyId },
             { $set: { currentBalance: (Number(targetBank.currentBalance) + delta).toFixed(4) } },
             opt
           );
@@ -846,143 +906,166 @@ accountingRouter.post(
   requirePermission('payments.manage'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const rawAllocs: Array<{ invoiceId?: string; expenseId?: string; amount: number }> = req.body.allocations || [];
-    const pay = normalizeDoc<any>(await PaymentModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean());
-    if (!pay) throw new HttpError(404, 'Payment record not found');
-
-    const [existingAllocsRaw, invRaw, expRaw] = await Promise.all([
-      PaymentAllocationModel.find({ paymentId: pay.id, companyId: u.companyId }).lean(),
-      InvoiceModel.find({ companyId: u.companyId }).lean(),
-      ExpenseModel.find({ companyId: u.companyId }).lean(),
-    ]);
-
-    const existingAllocs = normalizeDocs<any>(existingAllocsRaw);
-    const alreadyAllocated = existingAllocs.reduce((s, a) => s.plus(new Decimal(a.allocatedAmount)), new Decimal(0));
-    const invMap = new Map(normalizeDocs<any>(invRaw).map((i) => [i.id, i]));
-    const expMap = new Map(normalizeDocs<any>(expRaw).map((e) => [e.id, e]));
-
-    const targets = [];
-    for (const a of rawAllocs) {
-      if (a.invoiceId) {
-        const inv = invMap.get(a.invoiceId);
-        if (!inv) throw new HttpError(404, 'Target invoice not found');
-        targets.push({
-          targetId: inv.id,
-          remainingBalance: Math.max(0, Number(inv.totalAmount) - Number(inv.paidAmount)),
-          requestedAmount: a.amount,
-        });
-      } else if (a.expenseId) {
-        const exp = expMap.get(a.expenseId);
-        if (!exp) throw new HttpError(404, 'Target expense not found');
-        targets.push({
-          targetId: exp.id,
-          remainingBalance: Math.max(0, Number(exp.totalAmount) - Number(exp.paidAmount)),
-          requestedAmount: a.amount,
-        });
+    return runWithIdempotency(req, res, u.companyId, `POST /payments/${req.params.id}/allocate`, async () => {
+      const rawInput = req.body?.allocations;
+      if (!Array.isArray(rawInput) || rawInput.length === 0 || rawInput.length > 100) {
+        throw new HttpError(400, 'Between 1 and 100 allocation entries are required.');
       }
-    }
+      const pay = normalizeDoc<any>(await PaymentModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean());
+      if (!pay) throw new HttpError(404, 'Payment record not found');
 
-    const check = validatePaymentAllocation(pay.amount, alreadyAllocated, targets);
-    if (!check.valid) throw new HttpError(400, check.error || 'Invalid payment allocation');
+      const normalizedAllocs = rawInput.map((a: any, idx: number) => {
+        const invId = optionalStringId(a?.invoiceId, `allocations[${idx}].invoiceId`);
+        const expId = optionalStringId(a?.expenseId, `allocations[${idx}].expenseId`);
+        if ((invId && expId) || (!invId && !expId)) {
+          throw new HttpError(400, 'Each allocation must target either invoiceId or expenseId (not both).');
+        }
+        if (invId && pay.paymentDirection !== 'Inbound') {
+          throw new HttpError(400, 'Outbound payments cannot be allocated to client invoices.');
+        }
+        if (expId && pay.paymentDirection !== 'Outbound') {
+          throw new HttpError(400, 'Inbound client payments cannot be allocated to supplier expenses.');
+        }
+        const amount = parseBoundedNumber(a?.amount, `allocations[${idx}].amount`, { min: 0.01, max: 1e12 });
+        return { invoiceId: invId, expenseId: expId, amount };
+      });
 
-    const today = new Date().toISOString().slice(0, 10);
-    await assertOpenFiscalPeriod(u.companyId, today);
+      const [existingAllocsRaw, invRaw, expRaw] = await Promise.all([
+        PaymentAllocationModel.find({ paymentId: pay.id, companyId: u.companyId }).lean(),
+        InvoiceModel.find({ companyId: u.companyId }).lean(),
+        ExpenseModel.find({ companyId: u.companyId }).lean(),
+      ]);
 
-    await runInTransaction(async (session) => {
-      const opt = sessionOpt(session);
-      let totalAdvanceCleared = 0;
+      const existingAllocs = normalizeDocs<any>(existingAllocsRaw);
+      const alreadyAllocated = existingAllocs.reduce((s, a) => s.plus(new Decimal(a.allocatedAmount)), new Decimal(0));
+      const invMap = new Map(normalizeDocs<any>(invRaw).map((i) => [i.id, { ...i }]));
+      const expMap = new Map(normalizeDocs<any>(expRaw).map((e) => [e.id, { ...e }]));
 
-      for (const a of rawAllocs) {
-        const amtDec = new Decimal(a.amount);
-        await createDoc(
-          PaymentAllocationModel,
-          {
-            companyId: u.companyId,
-            paymentId: pay.id,
-            invoiceId: a.invoiceId || null,
-            expenseId: a.expenseId || null,
-            allocatedAmount: amtDec.toFixed(4),
-          },
-          session
-        );
-
+      const targets = [];
+      for (const a of normalizedAllocs) {
         if (a.invoiceId) {
-          const inv = invMap.get(a.invoiceId)!;
-          const nextPaid = Number(inv.paidAmount) + amtDec.toNumber();
-          const nextStatus = nextPaid >= Number(inv.totalAmount) - 0.01 ? 'Paid' : 'Partially Paid';
-          await InvoiceModel.updateOne(
-            { _id: inv.id, companyId: u.companyId },
-            { $set: { paidAmount: nextPaid.toFixed(4), status: nextStatus } },
-            opt
-          );
-          if (pay.isAdvance) totalAdvanceCleared += amtDec.toNumber();
+          const inv = invMap.get(a.invoiceId);
+          if (!inv) throw new HttpError(404, 'Target invoice not found');
+          targets.push({
+            targetId: `inv:${inv.id}`,
+            remainingBalance: Math.max(0, Number(inv.totalAmount) - Number(inv.paidAmount)),
+            requestedAmount: a.amount,
+          });
         } else if (a.expenseId) {
-          const exp = expMap.get(a.expenseId)!;
-          const nextPaid = Number(exp.paidAmount) + amtDec.toNumber();
-          const nextStatus = nextPaid >= Number(exp.totalAmount) - 0.01 ? 'Paid' : 'Partially Paid';
-          await ExpenseModel.updateOne(
-            { _id: exp.id, companyId: u.companyId },
-            { $set: { paidAmount: nextPaid.toFixed(4), paymentStatus: nextStatus } },
-            opt
-          );
+          const exp = expMap.get(a.expenseId);
+          if (!exp) throw new HttpError(404, 'Target expense not found');
+          targets.push({
+            targetId: `exp:${exp.id}`,
+            remainingBalance: Math.max(0, Number(exp.totalAmount) - Number(exp.paidAmount)),
+            requestedAmount: a.amount,
+          });
         }
       }
 
-      if (totalAdvanceCleared > 0) {
-        const coaRows = normalizeDocs<any>(await ChartOfAccountModel.find({ companyId: u.companyId }, null, opt).lean());
-        const byCode = Object.fromEntries(coaRows.map((c) => [c.code, c]));
-        const advAcc = byCode['2100'];
-        const arAcc = byCode['1100'];
-        if (advAcc && arAcc) {
-          const amtStr = new Decimal(totalAdvanceCleared).toFixed(4);
-          const je = await createDoc<any>(
-            JournalEntryModel,
+      const check = validatePaymentAllocation(pay.amount, alreadyAllocated, targets);
+      if (!check.valid) throw new HttpError(400, check.error || 'Invalid payment allocation');
+
+      const today = new Date().toISOString().slice(0, 10);
+      await assertOpenFiscalPeriod(u.companyId, today);
+
+      await runInTransaction(async (session) => {
+        const opt = sessionOpt(session);
+        let totalAdvanceCleared = 0;
+
+        for (const a of normalizedAllocs) {
+          const amtDec = new Decimal(a.amount);
+          await createDoc(
+            PaymentAllocationModel,
             {
               companyId: u.companyId,
-              projectId: pay.projectId,
-              voucherNumber: `JV-ADV-${Date.now().toString().slice(-5)}`,
-              voucherType: 'Journal',
-              entryDate: today,
-              description: `Allocate client advance ${pay.paymentNumber} against invoice(s)`,
-              referenceType: 'PaymentAllocation',
-              referenceId: pay.id,
-              totalDebit: amtStr,
-              totalCredit: amtStr,
-              status: 'Posted',
-              postedBy: u.userId,
+              paymentId: pay.id,
+              invoiceId: a.invoiceId || null,
+              expenseId: a.expenseId || null,
+              allocatedAmount: amtDec.toFixed(4),
             },
             session
           );
 
-          await insertManyDocs(
-            JournalEntryLineModel,
-            [
-              {
-                companyId: u.companyId,
-                journalEntryId: je.id,
-                accountId: advAcc.id,
-                projectId: pay.projectId,
-                description: `Clear advance liability ${pay.paymentNumber}`,
-                debit: amtStr,
-                credit: '0',
-              },
-              {
-                companyId: u.companyId,
-                journalEntryId: je.id,
-                accountId: arAcc.id,
-                projectId: pay.projectId,
-                description: `Apply to AR ${pay.paymentNumber}`,
-                debit: '0',
-                credit: amtStr,
-              },
-            ],
-            session
-          );
+          if (a.invoiceId) {
+            const inv = invMap.get(a.invoiceId)!;
+            const nextPaid = Number(inv.paidAmount) + amtDec.toNumber();
+            inv.paidAmount = nextPaid.toFixed(4);
+            const nextStatus = nextPaid >= Number(inv.totalAmount) - 0.01 ? 'Paid' : 'Partially Paid';
+            await InvoiceModel.updateOne(
+              { _id: inv.id, companyId: u.companyId },
+              { $set: { paidAmount: inv.paidAmount, status: nextStatus } },
+              opt
+            );
+            if (pay.isAdvance) totalAdvanceCleared += amtDec.toNumber();
+          } else if (a.expenseId) {
+            const exp = expMap.get(a.expenseId)!;
+            const nextPaid = Number(exp.paidAmount) + amtDec.toNumber();
+            exp.paidAmount = nextPaid.toFixed(4);
+            const nextStatus = nextPaid >= Number(exp.totalAmount) - 0.01 ? 'Paid' : 'Partially Paid';
+            await ExpenseModel.updateOne(
+              { _id: exp.id, companyId: u.companyId },
+              { $set: { paidAmount: exp.paidAmount, paymentStatus: nextStatus } },
+              opt
+            );
+          }
         }
-      }
-    });
 
-    res.json({ ok: true, allocated: check.totalRequested.toNumber() });
+        if (totalAdvanceCleared > 0) {
+          const coaRows = normalizeDocs<any>(await ChartOfAccountModel.find({ companyId: u.companyId }, null, opt).lean());
+          const byCode = Object.fromEntries(coaRows.map((c) => [c.code, c]));
+          const advAcc = byCode['2100'];
+          const arAcc = byCode['1100'];
+          if (advAcc && arAcc) {
+            const amtStr = new Decimal(totalAdvanceCleared).toFixed(4);
+            const je = await createDoc<any>(
+              JournalEntryModel,
+              {
+                companyId: u.companyId,
+                projectId: pay.projectId,
+                voucherNumber: `JV-ADV-${Date.now().toString().slice(-5)}`,
+                voucherType: 'Journal',
+                entryDate: today,
+                description: `Allocate client advance ${pay.paymentNumber} against invoice(s)`,
+                referenceType: 'PaymentAllocation',
+                referenceId: pay.id,
+                totalDebit: amtStr,
+                totalCredit: amtStr,
+                status: 'Posted',
+                postedBy: u.userId,
+              },
+              session
+            );
+
+            await insertManyDocs(
+              JournalEntryLineModel,
+              [
+                {
+                  companyId: u.companyId,
+                  journalEntryId: je.id,
+                  accountId: advAcc.id,
+                  projectId: pay.projectId,
+                  description: `Clear advance liability ${pay.paymentNumber}`,
+                  debit: amtStr,
+                  credit: '0',
+                },
+                {
+                  companyId: u.companyId,
+                  journalEntryId: je.id,
+                  accountId: arAcc.id,
+                  projectId: pay.projectId,
+                  description: `Apply to AR ${pay.paymentNumber}`,
+                  debit: '0',
+                  credit: amtStr,
+                },
+              ],
+              session
+            );
+          }
+        }
+      });
+
+      return { status: 200, body: { ok: true, allocated: check.totalRequested.toNumber() } };
+    });
   })
 );
 
@@ -1052,18 +1135,47 @@ accountingRouter.post(
   requirePermission('ledger.post'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const { voucherType = 'Journal', entryDate, description, projectId = null, lines = [] } = req.body;
-    const resolvedDate = entryDate || new Date().toISOString().slice(0, 10);
+    const voucherType = assertEnum(
+      req.body?.voucherType,
+      ['Journal', 'Payment', 'Receipt', 'Contra'] as const,
+      'voucherType',
+      'Journal'
+    );
+    const resolvedDate = assertIsoDate(req.body?.entryDate, 'entryDate', true);
+    const description = optionalString(req.body?.description, 'description', 500, 'Manual Voucher');
+    const projectId = optionalStringId(req.body?.projectId, 'projectId');
+    const lines = Array.isArray(req.body?.lines) ? req.body.lines : [];
+    if (lines.length > 100) throw new HttpError(400, 'Manual journal entry cannot exceed 100 lines.');
+
     await assertOpenFiscalPeriod(u.companyId, resolvedDate);
+
+    if (projectId) {
+      const proj = await ProjectModel.findOne({ _id: projectId, companyId: u.companyId }).select('_id').lean();
+      if (!proj) throw new HttpError(404, 'Referenced project not found');
+    }
 
     const validation = validateBalancedJournal(lines);
     if (!validation.valid) {
       throw new HttpError(400, validation.error || 'Unbalanced journal entry');
     }
 
+    // Verify every referenced accountId belongs to this company's Chart of Accounts
+    const uniqueAccountIds = Array.from(new Set(lines.map((l: any) => requireStringId(l.accountId, 'accountId'))));
+    const foundAccounts = await ChartOfAccountModel.find({
+      companyId: u.companyId,
+      _id: { $in: uniqueAccountIds },
+    })
+      .select('_id')
+      .lean();
+    if (foundAccounts.length !== uniqueAccountIds.length) {
+      throw new HttpError(400, 'One or more journal lines reference an invalid or unauthorized Chart of Account ID.');
+    }
+
+    const year = new Date().getUTCFullYear();
     const existingCount = await JournalEntryModel.countDocuments({ companyId: u.companyId });
     const vPrefix = voucherType === 'Payment' ? 'PV' : voucherType === 'Receipt' ? 'RV' : voucherType === 'Contra' ? 'CV' : 'JV';
-    const voucherNumber = `${vPrefix}-2026-${String(existingCount + 50).padStart(3, '0')}`;
+    const seq = await nextSequenceNumber(u.companyId, vPrefix, year, existingCount + 49);
+    const voucherNumber = `${vPrefix}-${year}-${String(seq).padStart(3, '0')}`;
 
     const created = await runInTransaction(async (session) => {
       const je = await createDoc<any>(
@@ -1255,13 +1367,18 @@ accountingRouter.post(
   requirePermission('ledger.post'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const { name, startDate, endDate } = req.body;
-    if (!name || !startDate || !endDate) {
-      throw new HttpError(400, 'Period name, startDate, and endDate are required');
+    const name = optionalString(req.body?.name, 'name', 120);
+    const startDate = assertIsoDate(req.body?.startDate, 'startDate', false);
+    const endDate = assertIsoDate(req.body?.endDate, 'endDate', false);
+    if (!name) {
+      throw new HttpError(400, 'Period name is required');
+    }
+    if (startDate > endDate) {
+      throw new HttpError(400, 'Fiscal period startDate must be on or before endDate');
     }
     const created = await createDoc(FiscalPeriodModel, {
       companyId: u.companyId,
-      name: String(name).trim(),
+      name,
       startDate,
       endDate,
       isClosed: false,
@@ -1457,6 +1574,7 @@ accountingRouter.delete(
       await InvoiceModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
     );
     if (!inv) throw new HttpError(404, 'Invoice not found');
+    await assertOpenFiscalPeriod(u.companyId, inv.invoiceDate);
 
     await runInTransaction(async (session) => {
       const opt = sessionOpt(session);
@@ -1510,6 +1628,7 @@ accountingRouter.delete(
       await CreditNoteModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
     );
     if (!cn) throw new HttpError(404, 'Credit note not found');
+    await assertOpenFiscalPeriod(u.companyId, cn.creditDate);
 
     await runInTransaction(async (session) => {
       const opt = sessionOpt(session);
@@ -1553,13 +1672,14 @@ accountingRouter.delete(
 // Delete Payment (reverses invoice/expense paid amounts, bank balance, and GL entries)
 accountingRouter.delete(
   '/payments/:id',
-  requirePermission('invoices.manage'),
+  requirePermission('payments.manage'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
     const pay = normalizeDoc<any>(
       await PaymentModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
     );
     if (!pay) throw new HttpError(404, 'Payment not found');
+    await assertOpenFiscalPeriod(u.companyId, pay.paymentDate);
 
     await runInTransaction(async (session) => {
       const opt = sessionOpt(session);
@@ -1620,7 +1740,7 @@ accountingRouter.delete(
         if (bank) {
           const reverseDelta = pay.paymentDirection === 'Inbound' ? -Number(pay.amount || 0) : Number(pay.amount || 0);
           await BankAccountModel.updateOne(
-            { _id: bank.id },
+            { _id: bank.id, companyId: u.companyId },
             { $set: { currentBalance: (Number(bank.currentBalance || 0) + reverseDelta).toFixed(4) } },
             opt
           );
@@ -1667,6 +1787,7 @@ accountingRouter.delete(
       await JournalEntryModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
     );
     if (!je) throw new HttpError(404, 'Journal entry not found');
+    await assertOpenFiscalPeriod(u.companyId, je.entryDate);
 
     await runInTransaction(async (session) => {
       const opt = sessionOpt(session);

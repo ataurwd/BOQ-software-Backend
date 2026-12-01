@@ -1,13 +1,16 @@
 import crypto from 'crypto';
 import { Router } from 'express';
+import { env } from '../../config/env.ts';
 import {
   RoleModel,
   ExpenseCategoryModel,
   SystemDefaultModel,
   CompanyMembershipModel,
+  CompanyInviteModel,
   UserModel,
   CompanyModel,
   CompanySettingsModel,
+  SessionModel,
   ActivityHistoryModel,
   AuditLogModel,
   NotificationModel,
@@ -17,12 +20,23 @@ import {
   normalizeDocs,
 } from '../../db/models.ts';
 import { CacheKeys, warmCache } from '../../lib/cache.ts';
-import { AuthRequest, requireAuth, requirePermission, hashPassword } from '../../middleware/auth.ts';
+import { sendTransactionalEmail } from '../../lib/mailer.ts';
+import { hashOpaqueToken } from '../../lib/totp.ts';
+import { AuthRequest, requireAuth, requirePermission } from '../../middleware/auth.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
-import { parseRolePermissions } from '../../utils/rbac.ts';
+import { canAssignRole, getRoleRank, hasPermission, isAdminRole, parseRolePermissions } from '../../utils/rbac.ts';
+import {
+  assertEnum,
+  optionalString,
+  parseBoundedNumber,
+  sanitizeHttpUrl,
+  sanitizeLogoUrl,
+} from '../../utils/validation.ts';
 
 export const adminRouter = Router();
 adminRouter.use(requireAuth);
+
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // System Lookups & RBAC Metadata (cached in warm serverless isolates)
 adminRouter.get(
@@ -110,49 +124,122 @@ adminRouter.get(
   })
 );
 
+adminRouter.get(
+  '/users/invites',
+  requirePermission('users.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const invites = normalizeDocs<any>(
+      await CompanyInviteModel.find({ companyId: u.companyId, status: 'pending' })
+        .select('email fullName roleCode department status expiresAt createdAt')
+        .sort({ createdAt: -1 })
+        .lean()
+    );
+    res.json(invites);
+  })
+);
+
+adminRouter.delete(
+  '/users/invites/:id',
+  requirePermission('users.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const del = await CompanyInviteModel.updateOne(
+      { _id: req.params.id, companyId: u.companyId, status: 'pending' },
+      { $set: { status: 'revoked' } }
+    );
+    if (!del.matchedCount) throw new HttpError(404, 'Pending invitation not found');
+    res.json({ ok: true, id: req.params.id });
+  })
+);
+
+/**
+ * Sends a consent-based invitation token out-of-band without attaching existing cross-tenant users
+ * silently or exposing their PII before they explicitly accept.
+ */
 adminRouter.post(
   '/users/invite',
   requirePermission('users.manage'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const { email, fullName, roleCode = 'estimator', department = '', password } = req.body;
-    if (!email || !fullName) throw new HttpError(400, 'Email and full name are required');
-    const emailLower = String(email).trim().toLowerCase();
+    const rawEmail = optionalString(req.body?.email, 'email', 200).toLowerCase();
+    const fullName = optionalString(req.body?.fullName, 'fullName', 100);
+    const roleCode = optionalString(req.body?.roleCode, 'roleCode', 64, 'estimator') || 'estimator';
+    const department = optionalString(req.body?.department, 'department', 100, 'General');
 
-    let existingUser = normalizeDoc<any>(await UserModel.findOne({ email: emailLower }).lean());
-    if (!existingUser) {
-      const initialPassword =
-        typeof password === 'string' && password.length >= 6
-          ? password
-          : crypto.randomBytes(12).toString('base64url');
-      existingUser = await createDoc<any>(UserModel, {
-        uid: `invited-${crypto.randomUUID()}`,
-        email: emailLower,
-        username: emailLower.split('@')[0],
-        fullName: String(fullName).trim(),
-        passwordHash: hashPassword(initialPassword),
-        emailVerified: true,
-        isActive: true,
-      });
+    if (!rawEmail || !rawEmail.includes('@') || !fullName) {
+      throw new HttpError(400, 'Valid email and full name are required');
     }
 
-    await CompanyMembershipModel.updateOne(
-      { companyId: u.companyId, userId: existingUser.id },
-      {
-        $set: { roleCode, department, status: 'active' },
-        $setOnInsert: {
-          _id: crypto.randomUUID(),
-          companyId: u.companyId,
-          userId: existingUser.id,
-          invitedBy: u.userId,
-        },
-      },
-      { upsert: true }
+    const roleDoc = await RoleModel.findOne({ code: roleCode }).select('_id code').lean();
+    if (!roleDoc) {
+      throw new HttpError(400, `Unknown role code "${roleCode}"`);
+    }
+    if (!canAssignRole(u.roleCode, roleCode)) {
+      throw new HttpError(403, `Your role "${u.roleCode}" cannot assign role "${roleCode}"`);
+    }
+
+    // Check only whether this email is ALREADY a member of THIS company (never reveal other tenants' users)
+    const existingUser = normalizeDoc<any>(await UserModel.findOne({ email: rawEmail }).select('_id').lean());
+    if (existingUser) {
+      const sameCompanyMem = await CompanyMembershipModel.findOne({
+        companyId: u.companyId,
+        userId: existingUser.id,
+        status: 'active',
+      })
+        .select('_id')
+        .lean();
+      if (sameCompanyMem) {
+        throw new HttpError(409, 'This user is already an active member of your company workspace.');
+      }
+    }
+
+    // Revoke any stale pending invite for this email in this company before creating a fresh one
+    await CompanyInviteModel.updateMany(
+      { companyId: u.companyId, email: rawEmail, status: 'pending' },
+      { $set: { status: 'revoked' } }
     );
 
-    warmCache.invalidate(CacheKeys.authContext(existingUser.id, u.companyId));
-    warmCache.invalidate(CacheKeys.demoMeta());
-    res.status(201).json({ ok: true, email: emailLower, roleCode });
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashOpaqueToken(rawToken);
+    const invite = await createDoc<any>(CompanyInviteModel, {
+      companyId: u.companyId,
+      email: rawEmail,
+      fullName,
+      roleCode,
+      department,
+      invitedBy: u.userId,
+      tokenHash,
+      status: 'pending',
+      expiresAt: new Date(Date.now() + INVITE_TTL_MS),
+    });
+
+    const inviteUrl = `${env.appBaseUrl}/?inviteToken=${encodeURIComponent(rawToken)}&email=${encodeURIComponent(rawEmail)}`;
+    await sendTransactionalEmail({
+      to: rawEmail,
+      subject: `You're invited to join ${u.companyName} on BOQ WIZ`,
+      text: `Hello ${fullName},\n\n${u.fullName} invited you to join ${u.companyName} as ${roleCode}.\nAccept your invitation (valid 7 days): ${inviteUrl}\n`,
+      html: `<p>Hello ${fullName.replace(/[<>&"]/g, '')},</p><p>${u.fullName.replace(/[<>&"]/g, '')} invited you to join <strong>${u.companyName.replace(/[<>&"]/g, '')}</strong> as <strong>${roleCode}</strong>.</p><p><a href="${inviteUrl}">Accept Invitation</a></p>`,
+    });
+
+    await createDoc(AuditLogModel, {
+      companyId: u.companyId,
+      userId: u.userId,
+      userEmail: u.email,
+      action: 'USER_INVITED',
+      entityType: 'company_invite',
+      entityId: invite.id,
+      newValueJson: { email: rawEmail, roleCode, department },
+    });
+
+    res.status(201).json({
+      ok: true,
+      invited: true,
+      status: 'pending',
+      inviteId: invite.id,
+      email: rawEmail,
+      roleCode,
+    });
   })
 );
 
@@ -161,11 +248,75 @@ adminRouter.patch(
   requirePermission('users.manage'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    await CompanyMembershipModel.updateOne(
-      { _id: req.params.membershipId, companyId: u.companyId },
-      { $set: { roleCode: String(req.body.roleCode), status: String(req.body.status || 'active') } }
+    const target = normalizeDoc<any>(
+      await CompanyMembershipModel.findOne({ _id: req.params.membershipId, companyId: u.companyId }).lean()
     );
-    warmCache.invalidatePrefix('authctx:');
+    if (!target) throw new HttpError(404, 'Team member not found');
+
+    const nextRoleCode =
+      req.body?.roleCode !== undefined
+        ? optionalString(req.body.roleCode, 'roleCode', 64)
+        : target.roleCode;
+    const nextStatus = assertEnum(
+      req.body?.status,
+      ['active', 'inactive', 'suspended'] as const,
+      'status',
+      target.status as 'active' | 'inactive' | 'suspended'
+    );
+
+    const roleDoc = await RoleModel.findOne({ code: nextRoleCode }).select('_id code').lean();
+    if (!roleDoc) {
+      throw new HttpError(400, `Unknown role code "${nextRoleCode}"`);
+    }
+    if (!canAssignRole(u.roleCode, nextRoleCode)) {
+      throw new HttpError(403, `Your role "${u.roleCode}" cannot assign role "${nextRoleCode}"`);
+    }
+    if (getRoleRank(target.roleCode) > getRoleRank(u.roleCode)) {
+      throw new HttpError(403, 'You cannot modify a member with a higher privilege role.');
+    }
+
+    // Protect the last remaining active owner from demotion or suspension
+    const wasActiveOwner = target.roleCode === 'owner' && target.status === 'active';
+    const willBeActiveOwner = nextRoleCode === 'owner' && nextStatus === 'active';
+    if (wasActiveOwner && !willBeActiveOwner) {
+      const otherOwners = await CompanyMembershipModel.countDocuments({
+        companyId: u.companyId,
+        roleCode: 'owner',
+        status: 'active',
+        _id: { $ne: target.id },
+      });
+      if (otherOwners === 0) {
+        throw new HttpError(400, 'Cannot demote or suspend the last active company owner.');
+      }
+    }
+
+    await CompanyMembershipModel.updateOne(
+      { _id: target.id, companyId: u.companyId },
+      {
+        $set: { roleCode: nextRoleCode, status: nextStatus },
+        $inc: { tokenVersion: 1 },
+      }
+    );
+
+    if (nextStatus !== 'active') {
+      await SessionModel.updateMany(
+        { userId: target.userId, companyId: u.companyId, revokedAt: null },
+        { $set: { revokedAt: new Date() } }
+      );
+    }
+
+    await createDoc(AuditLogModel, {
+      companyId: u.companyId,
+      userId: u.userId,
+      userEmail: u.email,
+      action: 'USER_ROLE_UPDATED',
+      entityType: 'company_membership',
+      entityId: target.id,
+      oldValueJson: { roleCode: target.roleCode, status: target.status },
+      newValueJson: { roleCode: nextRoleCode, status: nextStatus },
+    });
+
+    warmCache.invalidatePrefix(`authctx:${target.userId}:`);
     warmCache.invalidate(CacheKeys.demoMeta());
     res.json({ ok: true });
   })
@@ -195,52 +346,111 @@ adminRouter.put(
     const { company: cData, settings: sData } = req.body;
     const ops: Array<Promise<unknown>> = [];
 
-    if (cData) {
+    if (cData && typeof cData === 'object') {
+      const safeLogoUrl =
+        cData.logoUrl !== undefined ? sanitizeLogoUrl(cData.logoUrl) : undefined;
+      const safeWebsite =
+        cData.website !== undefined ? sanitizeHttpUrl(cData.website, 'website', true) : undefined;
+
       ops.push(
         CompanyModel.updateOne(
           { _id: u.companyId },
           {
             $set: {
-              name: cData.name,
-              tagline: cData.tagline,
-              address: cData.address,
-              phone: cData.phone,
-              email: cData.email,
-              website: cData.website,
-              binNumber: cData.binNumber,
-              tinNumber: cData.tinNumber,
-              ...(cData.logoUrl !== undefined ? { logoUrl: String(cData.logoUrl || '') } : {}),
+              ...(cData.name !== undefined ? { name: optionalString(cData.name, 'company.name', 160) } : {}),
+              ...(cData.tagline !== undefined ? { tagline: optionalString(cData.tagline, 'company.tagline', 240) } : {}),
+              ...(cData.address !== undefined ? { address: optionalString(cData.address, 'company.address', 500) } : {}),
+              ...(cData.phone !== undefined ? { phone: optionalString(cData.phone, 'company.phone', 60) } : {}),
+              ...(cData.email !== undefined ? { email: optionalString(cData.email, 'company.email', 200) } : {}),
+              ...(safeWebsite !== undefined ? { website: safeWebsite } : {}),
+              ...(cData.binNumber !== undefined ? { binNumber: optionalString(cData.binNumber, 'company.binNumber', 80) } : {}),
+              ...(cData.tinNumber !== undefined ? { tinNumber: optionalString(cData.tinNumber, 'company.tinNumber', 80) } : {}),
+              ...(safeLogoUrl !== undefined ? { logoUrl: safeLogoUrl } : {}),
               updatedAt: new Date(),
             },
           }
         )
       );
     }
-    if (sData) {
+    if (sData && typeof sData === 'object') {
+      const defaultTaxRate = parseBoundedNumber(sData.defaultTaxRate, 'defaultTaxRate', {
+        min: 0,
+        max: 100,
+        defaultValue: 15,
+      });
+      const defaultProfitMargin = parseBoundedNumber(sData.defaultProfitMargin, 'defaultProfitMargin', {
+        min: 0,
+        max: 500,
+        defaultValue: 25,
+      });
+      const defaultWastagePct = parseBoundedNumber(sData.defaultWastagePct, 'defaultWastagePct', {
+        min: 0,
+        max: 100,
+        defaultValue: 5,
+      });
+      const billingRoundingIncrement = parseBoundedNumber(
+        sData.billingRoundingIncrement,
+        'billingRoundingIncrement',
+        { min: 0, max: 1000, defaultValue: 0 }
+      );
+
       ops.push(
         CompanySettingsModel.updateOne(
           { companyId: u.companyId },
           {
             $set: {
-              ...(sData.currency !== undefined ? { currency: String(sData.currency || 'BDT') } : {}),
-              defaultTaxRate: String(sData.defaultTaxRate ?? 15),
+              ...(sData.currency !== undefined
+                ? { currency: optionalString(sData.currency, 'currency', 12, 'BDT') }
+                : {}),
+              defaultTaxRate: String(defaultTaxRate),
               taxInclusive: Boolean(sData.taxInclusive),
-              defaultProfitMargin: String(sData.defaultProfitMargin ?? 25),
-              defaultWastagePct: String(sData.defaultWastagePct ?? 5),
-              measurementMode: String(sData.measurementMode ?? 'shorthand'),
-              billingRoundingIncrement: String(sData.billingRoundingIncrement ?? 0),
-              quotationPrefix: String(sData.quotationPrefix ?? 'QTN'),
-              invoicePrefix: String(sData.invoicePrefix ?? 'INV'),
-              projectPrefix: String(sData.projectPrefix ?? 'PRJ'),
-              voucherPrefix: String(sData.voucherPrefix ?? 'VCH'),
-              termsAndConditions: String(sData.termsAndConditions ?? ''),
-              ...(sData.defaultIntro !== undefined ? { defaultIntro: String(sData.defaultIntro || '') } : {}),
-              ...(sData.defaultPayment !== undefined ? { defaultPayment: String(sData.defaultPayment || '') } : {}),
-              warrantyText: String(sData.warrantyText ?? ''),
-              exclusionsText: String(sData.exclusionsText ?? ''),
-              signatureTitle: String(sData.signatureTitle ?? 'Authorized Signatory'),
-              themePreference: String(sData.themePreference ?? 'light'),
-              languagePreference: String(sData.languagePreference ?? 'en'),
+              defaultProfitMargin: String(defaultProfitMargin),
+              defaultWastagePct: String(defaultWastagePct),
+              measurementMode: assertEnum(
+                sData.measurementMode,
+                [
+                  'shorthand',
+                  'architectural',
+                  'separate',
+                  'decimal_feet',
+                  'total_inches',
+                  'mm',
+                  'cm',
+                  'm',
+                  'fractional_inches',
+                  'standard',
+                  'decimal',
+                ] as const,
+                'measurementMode',
+                'shorthand'
+              ),
+              billingRoundingIncrement: String(billingRoundingIncrement),
+              quotationPrefix: optionalString(sData.quotationPrefix, 'quotationPrefix', 16, 'QTN'),
+              invoicePrefix: optionalString(sData.invoicePrefix, 'invoicePrefix', 16, 'INV'),
+              projectPrefix: optionalString(sData.projectPrefix, 'projectPrefix', 16, 'PRJ'),
+              voucherPrefix: optionalString(sData.voucherPrefix, 'voucherPrefix', 16, 'VCH'),
+              termsAndConditions: optionalString(sData.termsAndConditions, 'termsAndConditions', 8000, ''),
+              ...(sData.defaultIntro !== undefined
+                ? { defaultIntro: optionalString(sData.defaultIntro, 'defaultIntro', 4000, '') }
+                : {}),
+              ...(sData.defaultPayment !== undefined
+                ? { defaultPayment: optionalString(sData.defaultPayment, 'defaultPayment', 4000, '') }
+                : {}),
+              warrantyText: optionalString(sData.warrantyText, 'warrantyText', 2000, ''),
+              exclusionsText: optionalString(sData.exclusionsText, 'exclusionsText', 2000, ''),
+              signatureTitle: optionalString(sData.signatureTitle, 'signatureTitle', 120, 'Authorized Signatory'),
+              themePreference: assertEnum(
+                sData.themePreference,
+                ['light', 'dark', 'system'] as const,
+                'themePreference',
+                'light'
+              ),
+              languagePreference: assertEnum(
+                sData.languagePreference,
+                ['en', 'bn'] as const,
+                'languagePreference',
+                'en'
+              ),
               updatedAt: new Date(),
             },
           }
@@ -255,15 +465,27 @@ adminRouter.put(
   })
 );
 
-// History, Audit Logs & Notifications
+// History, Audit Logs & Notifications (audit logs restricted to privileged roles)
 adminRouter.get(
   '/history',
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
+    const canViewAudits =
+      hasPermission(u.permissions, 'ledger.view', u.roleCode) ||
+      hasPermission(u.permissions, 'users.manage', u.roleCode);
+
     const [activitiesRaw, auditsRaw, notifsRaw] = await Promise.all([
       ActivityHistoryModel.find({ companyId: u.companyId }).sort({ createdAt: -1 }).limit(60).lean(),
-      AuditLogModel.find({ companyId: u.companyId }).sort({ createdAt: -1 }).limit(60).lean(),
-      NotificationModel.find({ companyId: u.companyId }).sort({ createdAt: -1 }).limit(25).lean(),
+      canViewAudits
+        ? AuditLogModel.find({ companyId: u.companyId }).sort({ createdAt: -1 }).limit(60).lean()
+        : Promise.resolve([]),
+      NotificationModel.find({
+        companyId: u.companyId,
+        $or: [{ userId: null }, { userId: u.userId }],
+      })
+        .sort({ createdAt: -1 })
+        .limit(25)
+        .lean(),
     ]);
     res.json({
       activities: normalizeDocs(activitiesRaw),
@@ -276,8 +498,18 @@ adminRouter.get(
 adminRouter.post(
   '/notifications/:id/read',
   asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const notif = normalizeDoc<any>(
+      await NotificationModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!notif) throw new HttpError(404, 'Notification not found');
+    const isPersonal = notif.userId === u.userId;
+    const isCompanyWide = !notif.userId;
+    if (!isPersonal && !(isCompanyWide && (isAdminRole(u.roleCode) || hasPermission(u.permissions, 'settings.manage', u.roleCode)))) {
+      throw new HttpError(403, 'Insufficient permission to modify this notification');
+    }
     await NotificationModel.updateOne(
-      { _id: req.params.id, companyId: req.authUser!.companyId },
+      { _id: notif.id, companyId: u.companyId },
       { $set: { isRead: true } }
     );
     res.json({ ok: true });
@@ -286,15 +518,16 @@ adminRouter.post(
 
 adminRouter.post(
   '/reports/log',
+  requirePermission('reports.client'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
     const reportCode = `RPT-${Date.now().toString().slice(-6)}`;
     const created = await createDoc(ReportModel, {
       companyId: u.companyId,
       reportCode,
-      reportType: String(req.body.reportType || 'General'),
-      title: String(req.body.title || 'Financial Report'),
-      parametersJson: req.body.parameters || {},
+      reportType: optionalString(req.body?.reportType, 'reportType', 80, 'General'),
+      title: optionalString(req.body?.title, 'title', 200, 'Financial Report'),
+      parametersJson: req.body?.parameters && typeof req.body.parameters === 'object' ? req.body.parameters : {},
       generatedBy: u.userId,
     });
     res.status(201).json(created);
@@ -313,9 +546,29 @@ adminRouter.delete(
     if (target.userId === u.userId) {
       throw new HttpError(400, 'You cannot delete your own active account membership.');
     }
+    if (getRoleRank(target.roleCode) > getRoleRank(u.roleCode)) {
+      throw new HttpError(403, 'You cannot remove a member with a higher privilege role.');
+    }
+    if (target.roleCode === 'owner' && target.status === 'active') {
+      const otherOwners = await CompanyMembershipModel.countDocuments({
+        companyId: u.companyId,
+        roleCode: 'owner',
+        status: 'active',
+        _id: { $ne: target.id },
+      });
+      if (otherOwners === 0) {
+        throw new HttpError(400, 'Cannot remove the last active company owner.');
+      }
+    }
 
-    await CompanyMembershipModel.deleteOne({ _id: target.id, companyId: u.companyId });
-    warmCache.invalidatePrefix('authctx:');
+    await Promise.all([
+      CompanyMembershipModel.deleteOne({ _id: target.id, companyId: u.companyId }),
+      SessionModel.updateMany(
+        { userId: target.userId, companyId: u.companyId, revokedAt: null },
+        { $set: { revokedAt: new Date() } }
+      ),
+    ]);
+    warmCache.invalidatePrefix(`authctx:${target.userId}:`);
     warmCache.invalidate(CacheKeys.demoMeta());
 
     await createDoc(AuditLogModel, {
@@ -348,8 +601,18 @@ adminRouter.delete(
   '/notifications/:id',
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    await NotificationModel.deleteOne({ _id: req.params.id, companyId: u.companyId });
-    res.json({ ok: true, id: req.params.id });
+    const notif = normalizeDoc<any>(
+      await NotificationModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
+    );
+    if (!notif) throw new HttpError(404, 'Notification not found');
+    const isPersonal = notif.userId === u.userId;
+    const canDeleteCompanyWide =
+      !notif.userId && (isAdminRole(u.roleCode) || hasPermission(u.permissions, 'settings.manage', u.roleCode));
+    if (!isPersonal && !canDeleteCompanyWide) {
+      throw new HttpError(403, 'Insufficient permission to delete company-wide notifications');
+    }
+    await NotificationModel.deleteOne({ _id: notif.id, companyId: u.companyId });
+    res.json({ ok: true, id: notif.id });
   })
 );
 

@@ -126,6 +126,9 @@ export function parseFeetInches(input: string): bigint {
   if (parts.length > 2) {
     throw new MeasurementValidationError(`Invalid feet-inch format "${raw}".`);
   }
+  if (parts[0].length > 9) {
+    throw new MeasurementValidationError(`Feet value "${parts[0]}" exceeds maximum supported digits (9).`);
+  }
 
   const feet = BigInt(parts[0]);
   let inches = 0n;
@@ -340,12 +343,22 @@ export function parseMeasurement(
   };
 }
 
+const MAX_FORMULA_LENGTH = 256;
+const MAX_FORMULA_TOKENS = 100;
+const MAX_FORMULA_DEPTH = 20;
+
 // Restricted safe mathematical expression evaluator (NO eval / Function)
 export function evaluateBoqFormula(
   expression: string,
   variables: Record<string, number | Decimal>
 ): Decimal {
+  if (typeof expression !== 'string' || expression.trim().length > MAX_FORMULA_LENGTH) {
+    throw new MeasurementValidationError(`Formula exceeds maximum length of ${MAX_FORMULA_LENGTH} characters.`);
+  }
   const tokens = tokenizeExpression(expression, variables);
+  if (tokens.length > MAX_FORMULA_TOKENS) {
+    throw new MeasurementValidationError(`Formula exceeds maximum complexity (${MAX_FORMULA_TOKENS} tokens).`);
+  }
   let pos = 0;
 
   function peek(): string | undefined {
@@ -356,21 +369,24 @@ export function evaluateBoqFormula(
     return tokens[pos++];
   }
 
-  function parseExpression(): Decimal {
-    let left = parseTerm();
+  function parseExpression(depth: number): Decimal {
+    if (depth > MAX_FORMULA_DEPTH) {
+      throw new MeasurementValidationError(`Formula nesting exceeds maximum depth (${MAX_FORMULA_DEPTH}).`);
+    }
+    let left = parseTerm(depth);
     while (peek() === '+' || peek() === '-') {
       const op = consume();
-      const right = parseTerm();
+      const right = parseTerm(depth);
       left = op === '+' ? left.plus(right) : left.minus(right);
     }
     return left;
   }
 
-  function parseTerm(): Decimal {
-    let left = parseFactor();
+  function parseTerm(depth: number): Decimal {
+    let left = parseFactor(depth);
     while (peek() === '*' || peek() === '/') {
       const op = consume();
-      const right = parseFactor();
+      const right = parseFactor(depth);
       if (op === '/') {
         if (right.isZero()) throw new MeasurementValidationError('Division by zero in custom formula.');
         left = left.div(right);
@@ -381,24 +397,34 @@ export function evaluateBoqFormula(
     return left;
   }
 
-  function parseFactor(): Decimal {
+  function parseFactor(depth: number): Decimal {
+    if (depth > MAX_FORMULA_DEPTH) {
+      throw new MeasurementValidationError(`Formula nesting exceeds maximum depth (${MAX_FORMULA_DEPTH}).`);
+    }
     const tok = peek();
     if (!tok) throw new MeasurementValidationError('Unexpected end of formula.');
     if (tok === '(') {
       consume();
-      const val = parseExpression();
+      const val = parseExpression(depth + 1);
       if (consume() !== ')') throw new MeasurementValidationError('Mismatched parentheses in formula.');
       return val;
     }
     if (tok === '-') {
       consume();
-      return parseFactor().negated();
+      return parseFactor(depth + 1).negated();
     }
     consume();
-    return new Decimal(tok);
+    try {
+      const dec = new Decimal(tok);
+      if (!dec.isFinite()) throw new MeasurementValidationError(`Non-finite numeric value "${tok}" in formula.`);
+      return dec;
+    } catch (err) {
+      if (err instanceof MeasurementValidationError) throw err;
+      throw new MeasurementValidationError(`Invalid numeric token "${tok}" in formula.`);
+    }
   }
 
-  const result = parseExpression();
+  const result = parseExpression(0);
   if (pos < tokens.length) {
     throw new MeasurementValidationError(`Unexpected token "${tokens[pos]}" in formula.`);
   }
@@ -422,8 +448,13 @@ function tokenizeExpression(expression: string, variables: Record<string, number
     }
     if (/[0-9.]/.test(ch)) {
       let numStr = '';
+      let dotCount = 0;
       while (i < expr.length && /[0-9.]/.test(expr[i])) {
+        if (expr[i] === '.') dotCount += 1;
         numStr += expr[i++];
+      }
+      if (dotCount > 1 || numStr === '.') {
+        throw new MeasurementValidationError(`Malformed number "${numStr}" in formula.`);
       }
       tokens.push(numStr);
       continue;

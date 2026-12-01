@@ -159,8 +159,35 @@ export function validateBalancedJournal(lines: JournalLineInput[]): {
   let totalCredit = new Decimal(0);
 
   for (const line of lines) {
-    const d = new Decimal(line.debit || 0);
-    const c = new Decimal(line.credit || 0);
+    if (!line || typeof line.accountId !== 'string' || !line.accountId.trim()) {
+      return {
+        valid: false,
+        totalDebit,
+        totalCredit,
+        error: 'Each journal line must specify a valid accountId.',
+      };
+    }
+    let d: Decimal;
+    let c: Decimal;
+    try {
+      d = new Decimal(line.debit ?? 0);
+      c = new Decimal(line.credit ?? 0);
+    } catch {
+      return {
+        valid: false,
+        totalDebit,
+        totalCredit,
+        error: 'Journal line contains an invalid numeric debit or credit value.',
+      };
+    }
+    if (!d.isFinite() || !c.isFinite()) {
+      return {
+        valid: false,
+        totalDebit,
+        totalCredit,
+        error: 'Debit and credit amounts must be finite numbers.',
+      };
+    }
     if (d.isNegative() || c.isNegative()) {
       return {
         valid: false,
@@ -362,29 +389,49 @@ export function validatePaymentAllocation(
   alreadyAllocated: number | string | Decimal,
   allocations: AllocationTarget[]
 ): { valid: boolean; totalRequested: Decimal; error?: string } {
-  const payDec = new Decimal(paymentAmount || 0);
-  const existingDec = new Decimal(alreadyAllocated || 0);
-  if (payDec.lte(0)) {
-    return { valid: false, totalRequested: new Decimal(0), error: 'Payment amount must be greater than zero.' };
+  let payDec: Decimal;
+  let existingDec: Decimal;
+  try {
+    payDec = new Decimal(paymentAmount ?? 0);
+    existingDec = new Decimal(alreadyAllocated ?? 0);
+  } catch {
+    return { valid: false, totalRequested: new Decimal(0), error: 'Invalid payment amount.' };
+  }
+  if (!payDec.isFinite() || !existingDec.isFinite() || payDec.lte(0)) {
+    return { valid: false, totalRequested: new Decimal(0), error: 'Payment amount must be a finite positive number.' };
   }
   if (!allocations || allocations.length === 0) {
     return { valid: false, totalRequested: new Decimal(0), error: 'At least one allocation target is required.' };
   }
 
   let totalRequested = new Decimal(0);
+  // Aggregate duplicate targetIds so splitting one target across multiple entries cannot bypass remainingBalance
+  const targetRequestedMap = new Map<string, { requested: Decimal; remaining: Decimal }>();
+
   for (const alloc of allocations) {
-    const reqDec = new Decimal(alloc.requestedAmount || 0);
-    const remDec = new Decimal(alloc.remainingBalance || 0);
-    if (reqDec.lte(0)) {
-      return { valid: false, totalRequested, error: 'Each allocated amount must be positive.' };
+    let reqDec: Decimal;
+    let remDec: Decimal;
+    try {
+      reqDec = new Decimal(alloc.requestedAmount ?? 0);
+      remDec = new Decimal(alloc.remainingBalance ?? 0);
+    } catch {
+      return { valid: false, totalRequested, error: 'Invalid allocation amount.' };
     }
-    if (reqDec.gt(remDec.plus(0.01))) {
+    if (!reqDec.isFinite() || !remDec.isFinite() || reqDec.lte(0)) {
+      return { valid: false, totalRequested, error: 'Each allocated amount must be a finite positive number.' };
+    }
+
+    const prev = targetRequestedMap.get(alloc.targetId);
+    const cumulativeForTarget = prev ? prev.requested.plus(reqDec) : reqDec;
+    const minRemaining = prev ? Decimal.min(prev.remaining, remDec) : remDec;
+    if (cumulativeForTarget.gt(minRemaining.plus(0.01))) {
       return {
         valid: false,
         totalRequested,
-        error: `Allocation (${reqDec.toFixed(2)}) exceeds target remaining balance (${remDec.toFixed(2)}).`,
+        error: `Allocation (${cumulativeForTarget.toFixed(2)}) exceeds target remaining balance (${minRemaining.toFixed(2)}).`,
       };
     }
+    targetRequestedMap.set(alloc.targetId, { requested: cumulativeForTarget, remaining: minRemaining });
     totalRequested = totalRequested.plus(reqDec);
   }
 
@@ -404,8 +451,12 @@ export function isDateInClosedFiscalPeriod(
   entryDate: string,
   periods: Array<{ name: string; startDate: string; endDate: string; isClosed: boolean }>
 ): { closed: boolean; periodName?: string } {
+  const cleanDate = String(entryDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+    throw new Error(`Invalid ISO date "${cleanDate}" for fiscal period check (expected YYYY-MM-DD).`);
+  }
   for (const p of periods) {
-    if (p.isClosed && entryDate >= p.startDate && entryDate <= p.endDate) {
+    if (p.isClosed && cleanDate >= p.startDate && cleanDate <= p.endDate) {
       return { closed: true, periodName: p.name };
     }
   }

@@ -14,6 +14,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify no .env or private keys committed
+        run: |
+          if git ls-files | grep -E '(^|/)\.env($|\.)' | grep -v '\.example$'; then
+            echo "ERROR: Environment file with secrets must not be committed!"
+            exit 1
+          fi
+          if git grep -nE 'mongodb\+srv://[^/\s]+:[^@\s]+@|-----BEGIN (RSA |EC |)PRIVATE KEY-----' -- 'src/' 'api/'; then
+            echo "ERROR: Hardcoded credential or private key detected!"
+            exit 1
+          fi
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -23,11 +34,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Dependency vulnerability scan
+        run: npm audit --audit-level=high
+
       - name: Type check
         run: npm run lint
 
       - name: Build TypeScript
         run: npm run build
 
-      - name: Run unit tests
+      - name: Run unit & security tests
         run: npm test

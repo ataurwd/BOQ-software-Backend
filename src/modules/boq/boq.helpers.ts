@@ -37,15 +37,20 @@ export function computeDiscountAndGrandTotal(
   rawType?: string,
   rawValue?: number | string
 ) {
-  const cleanSub = Math.max(0, round2(Number(subtotal) || 0));
+  const numSub = Number(subtotal);
+  const cleanSub = Number.isFinite(numSub) ? Math.max(0, round2(numSub)) : 0;
   const discountType = rawType === 'percentage' || rawType === 'percent' ? 'percentage' : 'fixed';
-  const discountValue = Math.max(0, Number(rawValue) || 0);
+  const rawNum = Number(rawValue);
+  let discountValue = Number.isFinite(rawNum) ? Math.max(0, rawNum) : 0;
+  if (discountType === 'percentage' && discountValue > 100) {
+    discountValue = 100;
+  }
 
   let discountAmount = 0;
   if (discountValue > 0) {
     discountAmount =
       discountType === 'percentage'
-        ? round2((cleanSub * discountValue) / 100)
+        ? Math.min(cleanSub, round2((cleanSub * discountValue) / 100))
         : Math.min(cleanSub, round2(discountValue));
   }
 
@@ -77,6 +82,9 @@ export function buildComputedBoqItems({
   measurementMode,
   roundingInc = '0',
 }: SaveItemsInput) {
+  if (items.length > 500) {
+    throw new Error('A single BOQ version cannot exceed 500 rows.');
+  }
   const computedRows: Array<Record<string, any>> = [];
   let sumCost = 0;
   let sumAmount = 0;

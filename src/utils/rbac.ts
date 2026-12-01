@@ -31,6 +31,29 @@ export function parseRolePermissions(raw: unknown): string[] {
   return [];
 }
 
+export const ROLE_RANK: Record<string, number> = {
+  super_admin: 100,
+  owner: 90,
+  md: 80,
+  accounts_manager: 60,
+  pm: 50,
+  estimator: 40,
+  architect: 30,
+  employee: 20,
+  viewer: 10,
+};
+
+export function getRoleRank(roleCode?: string | null): number {
+  if (!roleCode) return 0;
+  return ROLE_RANK[roleCode] ?? 0;
+}
+
+export function canAssignRole(actorRole: string | undefined, targetRole: string): boolean {
+  if (!actorRole || !(targetRole in ROLE_RANK)) return false;
+  if (targetRole === 'super_admin' && actorRole !== 'super_admin') return false;
+  return getRoleRank(actorRole) >= getRoleRank(targetRole);
+}
+
 export function isAdminRole(roleCode?: string | null): boolean {
   return roleCode === 'super_admin' || roleCode === 'owner' || roleCode === 'md';
 }

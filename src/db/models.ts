@@ -143,11 +143,20 @@ const userSchema = buildSchema(
     fullName: { type: String, required: true },
     phone: { type: String, default: '' },
     passwordHash: { type: String, default: '' },
+    tokenVersion: { type: Number, default: 1, required: true },
     twoFactorEnabled: { type: Boolean, default: false, required: true },
-    twoFactorCode: { type: String, default: '' },
+    twoFactorCode: { type: String, default: '' }, // Legacy field; kept empty
+    twoFactorSecretEnc: { type: String, default: '' },
+    twoFactorPendingSecretEnc: { type: String, default: '' },
+    twoFactorLastStep: { type: Number, default: 0, required: true },
+    twoFactorRecoveryHashes: { type: [String], default: [] },
     emailVerified: { type: Boolean, default: true, required: true },
-    resetToken: { type: String, default: '' },
+    resetToken: { type: String, default: '' }, // Legacy field; kept empty
+    resetTokenHash: { type: String, default: '' },
     resetTokenExpiresAt: { type: Date, default: null },
+    resetTokenAttempts: { type: Number, default: 0, required: true },
+    failedLoginAttempts: { type: Number, default: 0, required: true },
+    lockedUntil: { type: Date, default: null },
     isActive: { type: Boolean, default: true, required: true },
     lastLoginAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now, required: true },
@@ -186,6 +195,7 @@ const companyMembershipSchema = buildSchema(
     roleCode: { type: String, required: true },
     department: { type: String, default: 'Architecture & Estimation' },
     status: { type: String, default: 'active', required: true },
+    tokenVersion: { type: Number, default: 1, required: true },
     invitedBy: { type: String, default: null },
     joinedAt: { type: Date, default: Date.now, required: true },
     createdAt: { type: Date, default: Date.now, required: true },
@@ -968,6 +978,7 @@ const notificationSchema = buildSchema(
   {
     companyId: { type: String, required: true, index: true },
     userId: { type: String, default: null },
+    projectId: { type: String, default: null, index: true },
     title: { type: String, required: true },
     message: { type: String, required: true },
     category: { type: String, default: 'Financial', required: true },
@@ -1115,13 +1126,15 @@ const idempotencyKeySchema = buildSchema(
     companyId: { type: String, required: true },
     idempotencyKey: { type: String, required: true },
     endpoint: { type: String, required: true },
+    status: { type: String, enum: ['pending', 'completed'], default: 'completed', required: true },
     responseStatus: { type: Number, default: 200, required: true },
     responseBodyJson: { type: Schema.Types.Mixed, default: {}, required: true },
     createdAt: { type: Date, default: Date.now, required: true },
   },
   'idempotency_keys'
 );
-idempotencyKeySchema.index({ companyId: 1, idempotencyKey: 1 }, { unique: true });
+idempotencyKeySchema.index({ companyId: 1, endpoint: 1, idempotencyKey: 1 }, { unique: true });
+idempotencyKeySchema.index({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 7 });
 
 // 56. System Defaults (Database-stored templates for new companies & lookups)
 const systemDefaultSchema = buildSchema(
@@ -1132,6 +1145,62 @@ const systemDefaultSchema = buildSchema(
   },
   'system_defaults'
 );
+
+// 57. Revocable Sessions (Refresh tokens + session revocation)
+const sessionSchema = buildSchema(
+  {
+    userId: { type: String, required: true, index: true },
+    companyId: { type: String, required: true, index: true },
+    refreshTokenHash: { type: String, required: true, unique: true },
+    rememberMe: { type: Boolean, default: true, required: true },
+    ipAddress: { type: String, default: '' },
+    userAgent: { type: String, default: '' },
+    revokedAt: { type: Date, default: null },
+    expiresAt: { type: Date, required: true },
+    createdAt: { type: Date, default: Date.now, required: true },
+  },
+  'sessions'
+);
+sessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+// 58. Distributed Rate Limits (MongoDB-backed with TTL for serverless isolates)
+const rateLimitSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    count: { type: Number, default: 0, required: true },
+    expiresAt: { type: Date, required: true },
+  },
+  { collection: 'rate_limits', versionKey: false }
+);
+rateLimitSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+// 59. Atomic Sequential Counters (prevents code reuse after deletes & concurrent collisions)
+const counterSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    seq: { type: Number, default: 0, required: true },
+  },
+  { collection: 'counters', versionKey: false }
+);
+
+// 60. Company Invitations (consent-based invite tokens; prevents cross-tenant PII leakage)
+const companyInviteSchema = buildSchema(
+  {
+    companyId: { type: String, required: true, index: true },
+    email: { type: String, required: true, index: true },
+    fullName: { type: String, default: '' },
+    roleCode: { type: String, required: true },
+    department: { type: String, default: 'General' },
+    invitedBy: { type: String, required: true },
+    tokenHash: { type: String, required: true, unique: true },
+    status: { type: String, enum: ['pending', 'accepted', 'revoked'], default: 'pending', required: true },
+    expiresAt: { type: Date, required: true },
+    createdAt: { type: Date, default: Date.now, required: true },
+  },
+  'company_invites'
+);
+companyInviteSchema.index({ companyId: 1, email: 1, status: 1 });
+companyInviteSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 });
 
 // Compound indexes for fast tenant-scoped queries & sort elimination on MongoDB Atlas
 projectSchema.index({ companyId: 1, createdAt: -1 });
@@ -1148,74 +1217,91 @@ activityHistorySchema.index({ companyId: 1, createdAt: -1 });
 auditLogSchema.index({ companyId: 1, createdAt: -1 });
 notificationSchema.index({ companyId: 1, createdAt: -1 });
 
-export const SystemDefaultModel = mongoose.models.SystemDefault || mongoose.model('SystemDefault', systemDefaultSchema);
-export const CompanyModel = mongoose.models.Company || mongoose.model('Company', companySchema);
-export const CompanySettingsModel = mongoose.models.CompanySettings || mongoose.model('CompanySettings', companySettingsSchema);
-export const UserModel = mongoose.models.User || mongoose.model('User', userSchema);
-export const RoleModel = mongoose.models.Role || mongoose.model('Role', roleSchema);
-export const PermissionModel = mongoose.models.Permission || mongoose.model('Permission', permissionSchema);
-export const CompanyMembershipModel =
-  mongoose.models.CompanyMembership || mongoose.model('CompanyMembership', companyMembershipSchema);
-export const ClientModel = mongoose.models.Client || mongoose.model('Client', clientSchema);
-export const ProjectModel = mongoose.models.Project || mongoose.model('Project', projectSchema);
-export const ProjectRoomModel = mongoose.models.ProjectRoom || mongoose.model('ProjectRoom', projectRoomSchema);
-export const ProjectDocumentModel =
-  mongoose.models.ProjectDocument || mongoose.model('ProjectDocument', projectDocumentSchema);
-export const ProjectAssignmentModel =
-  mongoose.models.ProjectAssignment || mongoose.model('ProjectAssignment', projectAssignmentSchema);
-export const BoqHeaderModel = mongoose.models.BoqHeader || mongoose.model('BoqHeader', boqHeaderSchema);
-export const BoqVersionModel = mongoose.models.BoqVersion || mongoose.model('BoqVersion', boqVersionSchema);
-export const BoqSectionModel = mongoose.models.BoqSection || mongoose.model('BoqSection', boqSectionSchema);
-export const BoqItemModel = mongoose.models.BoqItem || mongoose.model('BoqItem', boqItemSchema);
-export const BoqMeasurementModel = mongoose.models.BoqMeasurement || mongoose.model('BoqMeasurement', boqMeasurementSchema);
-export const MaterialCategoryModel =
-  mongoose.models.MaterialCategory || mongoose.model('MaterialCategory', materialCategorySchema);
-export const SupplierModel = mongoose.models.Supplier || mongoose.model('Supplier', supplierSchema);
-export const ContractorModel = mongoose.models.Contractor || mongoose.model('Contractor', contractorSchema);
-export const MaterialModel = mongoose.models.Material || mongoose.model('Material', materialSchema);
-export const MaterialRateModel = mongoose.models.MaterialRate || mongoose.model('MaterialRate', materialRateSchema);
-export const RateHistoryModel = mongoose.models.RateHistory || mongoose.model('RateHistory', rateHistorySchema);
-export const QuotationModel = mongoose.models.Quotation || mongoose.model('Quotation', quotationSchema);
-export const QuotationItemModel = mongoose.models.QuotationItem || mongoose.model('QuotationItem', quotationItemSchema);
-export const QuotationVersionModel =
-  mongoose.models.QuotationVersion || mongoose.model('QuotationVersion', quotationVersionSchema);
-export const PurchaseOrderModel = mongoose.models.PurchaseOrder || mongoose.model('PurchaseOrder', purchaseOrderSchema);
-export const PurchaseOrderItemModel =
-  mongoose.models.PurchaseOrderItem || mongoose.model('PurchaseOrderItem', purchaseOrderItemSchema);
-export const VariationOrderModel = mongoose.models.VariationOrder || mongoose.model('VariationOrder', variationOrderSchema);
-export const ExpenseCategoryModel =
-  mongoose.models.ExpenseCategory || mongoose.model('ExpenseCategory', expenseCategorySchema);
-export const ExpenseModel = mongoose.models.Expense || mongoose.model('Expense', expenseSchema);
-export const ExpenseApprovalModel =
-  mongoose.models.ExpenseApproval || mongoose.model('ExpenseApproval', expenseApprovalSchema);
-export const InvoiceModel = mongoose.models.Invoice || mongoose.model('Invoice', invoiceSchema);
-export const InvoiceItemModel = mongoose.models.InvoiceItem || mongoose.model('InvoiceItem', invoiceItemSchema);
-export const ChartOfAccountModel = mongoose.models.ChartOfAccount || mongoose.model('ChartOfAccount', chartOfAccountSchema);
-export const BankAccountModel = mongoose.models.BankAccount || mongoose.model('BankAccount', bankAccountSchema);
-export const PaymentModel = mongoose.models.Payment || mongoose.model('Payment', paymentSchema);
-export const PaymentAllocationModel =
-  mongoose.models.PaymentAllocation || mongoose.model('PaymentAllocation', paymentAllocationSchema);
-export const CreditNoteModel = mongoose.models.CreditNote || mongoose.model('CreditNote', creditNoteSchema);
-export const FiscalPeriodModel = mongoose.models.FiscalPeriod || mongoose.model('FiscalPeriod', fiscalPeriodSchema);
-export const JournalEntryModel = mongoose.models.JournalEntry || mongoose.model('JournalEntry', journalEntrySchema);
-export const JournalEntryLineModel =
-  mongoose.models.JournalEntryLine || mongoose.model('JournalEntryLine', journalEntryLineSchema);
-export const BankReconciliationModel =
-  mongoose.models.BankReconciliation || mongoose.model('BankReconciliation', bankReconciliationSchema);
-export const OverheadAllocationModel =
-  mongoose.models.OverheadAllocation || mongoose.model('OverheadAllocation', overheadAllocationSchema);
-export const ReportModel = mongoose.models.Report || mongoose.model('Report', reportSchema);
-export const AttachmentModel = mongoose.models.Attachment || mongoose.model('Attachment', attachmentSchema);
-export const NotificationModel = mongoose.models.Notification || mongoose.model('Notification', notificationSchema);
-export const AuditLogModel = mongoose.models.AuditLog || mongoose.model('AuditLog', auditLogSchema);
-export const ActivityHistoryModel =
-  mongoose.models.ActivityHistory || mongoose.model('ActivityHistory', activityHistorySchema);
-export const BoqDeductionModel = mongoose.models.BoqDeduction || mongoose.model('BoqDeduction', boqDeductionSchema);
-export const BoqTemplateModel = mongoose.models.BoqTemplate || mongoose.model('BoqTemplate', boqTemplateSchema);
-export const BoqTemplateItemModel =
-  mongoose.models.BoqTemplateItem || mongoose.model('BoqTemplateItem', boqTemplateItemSchema);
-export const MaterialRecipeModel = mongoose.models.MaterialRecipe || mongoose.model('MaterialRecipe', materialRecipeSchema);
-export const MaterialRecipeItemModel =
-  mongoose.models.MaterialRecipeItem || mongoose.model('MaterialRecipeItem', materialRecipeItemSchema);
-export const RecentItemModel = mongoose.models.RecentItem || mongoose.model('RecentItem', recentItemSchema);
-export const IdempotencyKeyModel = mongoose.models.IdempotencyKey || mongoose.model('IdempotencyKey', idempotencyKeySchema);
+function getModel(name: string, schema: Schema<any>): Model<any> {
+  return (mongoose.models[name] as Model<any>) || mongoose.model<any>(name, schema);
+}
+
+export const SystemDefaultModel = getModel('SystemDefault', systemDefaultSchema);
+export const CompanyModel = getModel('Company', companySchema);
+export const CompanySettingsModel = getModel('CompanySettings', companySettingsSchema);
+export const UserModel = getModel('User', userSchema);
+export const RoleModel = getModel('Role', roleSchema);
+export const PermissionModel = getModel('Permission', permissionSchema);
+export const CompanyMembershipModel = getModel('CompanyMembership', companyMembershipSchema);
+export const ClientModel = getModel('Client', clientSchema);
+export const ProjectModel = getModel('Project', projectSchema);
+export const ProjectRoomModel = getModel('ProjectRoom', projectRoomSchema);
+export const ProjectDocumentModel = getModel('ProjectDocument', projectDocumentSchema);
+export const ProjectAssignmentModel = getModel('ProjectAssignment', projectAssignmentSchema);
+export const BoqHeaderModel = getModel('BoqHeader', boqHeaderSchema);
+export const BoqVersionModel = getModel('BoqVersion', boqVersionSchema);
+export const BoqSectionModel = getModel('BoqSection', boqSectionSchema);
+export const BoqItemModel = getModel('BoqItem', boqItemSchema);
+export const BoqMeasurementModel = getModel('BoqMeasurement', boqMeasurementSchema);
+export const MaterialCategoryModel = getModel('MaterialCategory', materialCategorySchema);
+export const SupplierModel = getModel('Supplier', supplierSchema);
+export const ContractorModel = getModel('Contractor', contractorSchema);
+export const MaterialModel = getModel('Material', materialSchema);
+export const MaterialRateModel = getModel('MaterialRate', materialRateSchema);
+export const RateHistoryModel = getModel('RateHistory', rateHistorySchema);
+export const QuotationModel = getModel('Quotation', quotationSchema);
+export const QuotationItemModel = getModel('QuotationItem', quotationItemSchema);
+export const QuotationVersionModel = getModel('QuotationVersion', quotationVersionSchema);
+export const PurchaseOrderModel = getModel('PurchaseOrder', purchaseOrderSchema);
+export const PurchaseOrderItemModel = getModel('PurchaseOrderItem', purchaseOrderItemSchema);
+export const VariationOrderModel = getModel('VariationOrder', variationOrderSchema);
+export const ExpenseCategoryModel = getModel('ExpenseCategory', expenseCategorySchema);
+export const ExpenseModel = getModel('Expense', expenseSchema);
+export const ExpenseApprovalModel = getModel('ExpenseApproval', expenseApprovalSchema);
+export const InvoiceModel = getModel('Invoice', invoiceSchema);
+export const InvoiceItemModel = getModel('InvoiceItem', invoiceItemSchema);
+export const ChartOfAccountModel = getModel('ChartOfAccount', chartOfAccountSchema);
+export const BankAccountModel = getModel('BankAccount', bankAccountSchema);
+export const PaymentModel = getModel('Payment', paymentSchema);
+export const PaymentAllocationModel = getModel('PaymentAllocation', paymentAllocationSchema);
+export const CreditNoteModel = getModel('CreditNote', creditNoteSchema);
+export const FiscalPeriodModel = getModel('FiscalPeriod', fiscalPeriodSchema);
+export const JournalEntryModel = getModel('JournalEntry', journalEntrySchema);
+export const JournalEntryLineModel = getModel('JournalEntryLine', journalEntryLineSchema);
+export const BankReconciliationModel = getModel('BankReconciliation', bankReconciliationSchema);
+export const OverheadAllocationModel = getModel('OverheadAllocation', overheadAllocationSchema);
+export const ReportModel = getModel('Report', reportSchema);
+export const AttachmentModel = getModel('Attachment', attachmentSchema);
+export const NotificationModel = getModel('Notification', notificationSchema);
+export const AuditLogModel = getModel('AuditLog', auditLogSchema);
+export const ActivityHistoryModel = getModel('ActivityHistory', activityHistorySchema);
+export const BoqDeductionModel = getModel('BoqDeduction', boqDeductionSchema);
+export const BoqTemplateModel = getModel('BoqTemplate', boqTemplateSchema);
+export const BoqTemplateItemModel = getModel('BoqTemplateItem', boqTemplateItemSchema);
+export const MaterialRecipeModel = getModel('MaterialRecipe', materialRecipeSchema);
+export const MaterialRecipeItemModel = getModel('MaterialRecipeItem', materialRecipeItemSchema);
+export const RecentItemModel = getModel('RecentItem', recentItemSchema);
+export const IdempotencyKeyModel = getModel('IdempotencyKey', idempotencyKeySchema);
+export const SessionModel = getModel('Session', sessionSchema);
+export const RateLimitModel = getModel('RateLimit', rateLimitSchema);
+export const CounterModel = getModel('Counter', counterSchema);
+export const CompanyInviteModel = getModel('CompanyInvite', companyInviteSchema);
+
+/** Generates an atomic monotonic sequence number per company/prefix/year (never reuses deleted numbers). */
+export async function nextSequenceNumber(
+  companyId: string,
+  prefix: string,
+  year = new Date().getFullYear(),
+  seedFloor = 0,
+  session?: ClientSession
+): Promise<number> {
+  const key = `${companyId}:${prefix}:${year}`;
+  if (seedFloor > 0) {
+    await CounterModel.updateOne(
+      { _id: key },
+      { $max: { seq: seedFloor } },
+      { upsert: true, ...(session ? { session } : {}) }
+    );
+  }
+  const updated = await CounterModel.findOneAndUpdate(
+    { _id: key },
+    { $inc: { seq: 1 } },
+    { upsert: true, new: true, ...(session ? { session } : {}) }
+  ).lean() as { seq?: number } | null;
+  return Number(updated?.seq || 1);
+}

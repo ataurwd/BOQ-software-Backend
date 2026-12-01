@@ -17,12 +17,20 @@ import {
   AuditLogModel,
   createDoc,
   insertManyDocs,
+  nextSequenceNumber,
   normalizeDoc,
   normalizeDocs,
 } from '../../db/models.ts';
 import { runInTransaction, sessionOpt } from '../../db/connection.ts';
 import { AuthRequest, requireAuth, requirePermission } from '../../middleware/auth.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
+import { hasPermission } from '../../utils/rbac.ts';
+import {
+  optionalStringId,
+  parseBoundedNumber,
+  parsePagination,
+  requireStringId,
+} from '../../utils/validation.ts';
 import {
   calculateBoqRow,
   CalcMethod,
@@ -37,20 +45,48 @@ import {
 export const boqRouter = Router();
 boqRouter.use(requireAuth);
 
-async function generateUniqueBoqCode(companyId: string, preferred?: string): Promise<string> {
+async function verifyTenantProjectAndClient(
+  companyId: string,
+  projectId: string | null,
+  clientId: string | null
+) {
+  const checks: Array<Promise<unknown>> = [];
+  if (projectId) {
+    checks.push(
+      ProjectModel.findOne({ _id: projectId, companyId })
+        .select('_id')
+        .lean()
+        .then((p) => {
+          if (!p) throw new HttpError(404, 'Referenced project not found in this workspace');
+        })
+    );
+  }
+  if (clientId) {
+    checks.push(
+      ClientModel.findOne({ _id: clientId, companyId })
+        .select('_id')
+        .lean()
+        .then((c) => {
+          if (!c) throw new HttpError(404, 'Referenced client not found in this workspace');
+        })
+    );
+  }
+  if (checks.length > 0) await Promise.all(checks);
+}
+
+async function generateUniqueBoqCode(companyId: string, preferred?: unknown): Promise<string> {
   const year = new Date().getUTCFullYear();
-  if (preferred && String(preferred).trim()) {
-    const clean = String(preferred).trim();
+  if (typeof preferred === 'string' && preferred.trim()) {
+    const clean = preferred.trim().slice(0, 64);
     const exists = await BoqHeaderModel.exists({ companyId, boqCode: clean });
     if (!exists) return clean;
   }
   const count = await BoqHeaderModel.countDocuments({ companyId });
-  let seq = count + 1;
-  while (seq < count + 500) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const seq = await nextSequenceNumber(companyId, 'BOQ', year, count);
     const candidate = `BOQ-${year}-${String(seq).padStart(4, '0')}`;
     const exists = await BoqHeaderModel.exists({ companyId, boqCode: candidate });
     if (!exists) return candidate;
-    seq += 1;
   }
   return `BOQ-${year}-${Date.now().toString().slice(-5)}`;
 }
@@ -63,12 +99,23 @@ boqRouter.get(
     const u = req.authUser!;
     const statusFilter = String(req.query.status || '').trim().toLowerCase();
     const searchQuery = String(req.query.q || '').trim().toLowerCase();
+    const { limit, skip } = parsePagination(req.query as Record<string, unknown>, {
+      defaultLimit: 200,
+      maxLimit: 500,
+    });
 
-    const [headerDocs, projDocs, clientDocs, verDocs] = await Promise.all([
-      BoqHeaderModel.find({ companyId: u.companyId }).sort({ createdAt: -1, updatedAt: -1 }).lean(),
+    const headerDocs = await BoqHeaderModel.find({ companyId: u.companyId })
+      .sort({ createdAt: -1, updatedAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
+    const headerIds = headerDocs.map((h: any) => String(h._id));
+    const [projDocs, clientDocs, verDocs] = await Promise.all([
       ProjectModel.find({ companyId: u.companyId }).select('name projectCode clientId address').lean(),
       ClientModel.find({ companyId: u.companyId }).select('name phone email address').lean(),
-      BoqVersionModel.find({ companyId: u.companyId }).lean(),
+      headerIds.length > 0
+        ? BoqVersionModel.find({ companyId: u.companyId, boqHeaderId: { $in: headerIds } }).lean()
+        : Promise.resolve([]),
     ]);
 
     const projMap = new Map(normalizeDocs<any>(projDocs).map((p) => [p.id, p]));
@@ -165,8 +212,6 @@ boqRouter.post(
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
     const {
-      projectId = null,
-      clientId = null,
       boqCode: rawBoqCode,
       boqDate = '',
       title,
@@ -188,10 +233,27 @@ boqRouter.post(
       items = [],
     } = req.body;
 
+    const projectId = optionalStringId(req.body.projectId, 'projectId');
+    const clientId = optionalStringId(req.body.clientId, 'clientId');
+    const safeDiscountValue = parseBoundedNumber(discountValue, 'discountValue', {
+      min: 0,
+      max: 1e12,
+      defaultValue: 0,
+    });
+    const requestedStatus = String(status || 'Draft').trim();
+    if (
+      requestedStatus.toLowerCase().includes('approved') &&
+      !hasPermission(u.permissions, 'boq.approve', u.roleCode)
+    ) {
+      throw new HttpError(403, 'Insufficient permission to create an approved BOQ');
+    }
+
     const cleanTitle = String(title || '').trim() || (clientName ? 'Interior Decoration Works' : '');
     if (!cleanTitle) {
       throw new HttpError(400, 'BOQ title or client name is required');
     }
+
+    await verifyTenantProjectAndClient(u.companyId, projectId, clientId);
 
     const [boqCode, settingsRaw] = await Promise.all([
       generateUniqueBoqCode(u.companyId, rawBoqCode),
@@ -205,8 +267,8 @@ boqRouter.post(
         BoqHeaderModel,
         {
           companyId: u.companyId,
-          projectId: projectId || null,
-          clientId: clientId || null,
+          projectId,
+          clientId,
           boqCode,
           boqDate: String(boqDate || ''),
           title: cleanTitle,
@@ -218,7 +280,7 @@ boqRouter.post(
           clientAddress: String(clientAddress || ''),
           projectLocation: String(projectLocation || ''),
           currency: String(currency || 'BDT'),
-          status: String(status || 'Draft'),
+          status: requestedStatus,
           measurementMode,
           notes: String(notes || ''),
           paymentTerms: String(paymentTerms || ''),
@@ -261,7 +323,7 @@ boqRouter.post(
         }
       }
 
-      const totals = computeDiscountAndGrandTotal(sumAmount, discountType, discountValue);
+      const totals = computeDiscountAndGrandTotal(sumAmount, discountType, safeDiscountValue);
       const totalProfit = Number((sumAmount - sumCost).toFixed(2));
 
       await BoqVersionModel.updateOne(
@@ -353,10 +415,39 @@ boqRouter.put(
       versionId: bodyVersionId,
     } = req.body;
 
-    const targetVersionId = bodyVersionId || header.activeVersionId;
+    const cleanProjectId =
+      projectId !== undefined ? optionalStringId(projectId, 'projectId') : undefined;
+    const cleanClientId =
+      clientId !== undefined ? optionalStringId(clientId, 'clientId') : undefined;
+    await verifyTenantProjectAndClient(
+      u.companyId,
+      cleanProjectId ?? null,
+      cleanClientId ?? null
+    );
+
+    if (
+      status !== undefined &&
+      String(status).toLowerCase().includes('approved') &&
+      !String(header.status || '').toLowerCase().includes('approved') &&
+      !hasPermission(u.permissions, 'boq.approve', u.roleCode)
+    ) {
+      throw new HttpError(403, 'Insufficient permission to set BOQ status to Approved');
+    }
+
+    const explicitVersionId = optionalStringId(bodyVersionId, 'versionId');
+    const targetVersionId = explicitVersionId || header.activeVersionId;
     const version = targetVersionId
-      ? normalizeDoc<any>(await BoqVersionModel.findOne({ _id: targetVersionId, companyId: u.companyId }).lean())
+      ? normalizeDoc<any>(
+          await BoqVersionModel.findOne({
+            _id: targetVersionId,
+            boqHeaderId: header.id,
+            companyId: u.companyId,
+          }).lean()
+        )
       : null;
+    if (explicitVersionId && !version) {
+      throw new HttpError(404, 'Target BOQ version not found for this BOQ');
+    }
 
     if (Array.isArray(items) && version?.isLocked) {
       throw new HttpError(
@@ -434,8 +525,8 @@ boqRouter.put(
           { _id: header.id, companyId: u.companyId },
           {
             $set: {
-              ...(projectId !== undefined ? { projectId: projectId || null } : {}),
-              ...(clientId !== undefined ? { clientId: clientId || null } : {}),
+              ...(cleanProjectId !== undefined ? { projectId: cleanProjectId } : {}),
+              ...(cleanClientId !== undefined ? { clientId: cleanClientId } : {}),
               boqCode: cleanBoqCode,
               ...(boqDate !== undefined ? { boqDate: String(boqDate) } : {}),
               ...(title !== undefined ? { title: String(title).trim() || header.title } : {}),
@@ -630,8 +721,14 @@ boqRouter.delete(
     if (!header) throw new HttpError(404, 'BOQ not found');
 
     const verDocs = normalizeDocs<any>(
-      await BoqVersionModel.find({ boqHeaderId: header.id, companyId: u.companyId }).select('_id').lean()
+      await BoqVersionModel.find({ boqHeaderId: header.id, companyId: u.companyId }).select('_id isLocked status').lean()
     );
+    const hasLockedOrApproved =
+      String(header.status || '').toLowerCase().includes('approved') ||
+      verDocs.some((v) => Boolean(v.isLocked) || String(v.status || '').toLowerCase().includes('approved'));
+    if (hasLockedOrApproved && !hasPermission(u.permissions, 'boq.approve', u.roleCode)) {
+      throw new HttpError(403, 'Deleting a locked or client-approved BOQ requires BOQ approval permission.');
+    }
     const verIds = verDocs.map((v) => v.id);
 
     await runInTransaction(async (session) => {
@@ -673,7 +770,9 @@ boqRouter.get(
     if (!header) throw new HttpError(404, 'BOQ not found');
 
     const [projectDoc, verDocs, companyDoc, settingsDoc] = await Promise.all([
-      header.projectId ? ProjectModel.findById(header.projectId).lean() : Promise.resolve(null),
+      header.projectId
+        ? ProjectModel.findOne({ _id: header.projectId, companyId: u.companyId }).lean()
+        : Promise.resolve(null),
       BoqVersionModel.find({ boqHeaderId: header.id, companyId: u.companyId })
         .sort({ versionNumber: -1 })
         .lean(),
@@ -847,26 +946,30 @@ boqRouter.post(
       notes = '',
     } = req.body;
 
-    if (
-      approveAsClientContract &&
-      u.roleCode !== 'owner' &&
-      u.roleCode !== 'md' &&
-      u.roleCode !== 'estimator' &&
-      u.roleCode !== 'super_admin'
-    ) {
+    if (approveAsClientContract && !hasPermission(u.permissions, 'boq.approve', u.roleCode)) {
       throw new HttpError(403, 'Insufficient permission to approve BOQ version');
     }
 
     const header = normalizeDoc<any>(await BoqHeaderModel.findOne({ _id: id, companyId: u.companyId }).lean());
     if (!header) throw new HttpError(404, 'BOQ not found');
 
-    const existingVersions = normalizeDocs<any>(await BoqVersionModel.find({ boqHeaderId: id }).lean());
+    const existingVersions = normalizeDocs<any>(
+      await BoqVersionModel.find({ boqHeaderId: header.id, companyId: u.companyId }).lean()
+    );
     const maxNum = existingVersions.reduce((m, v) => Math.max(m, v.versionNumber), 0);
 
-    const srcId = sourceVersionId || header.activeVersionId || existingVersions[0]?.id;
+    const requestedSrcId = optionalStringId(sourceVersionId, 'sourceVersionId');
+    const srcId = requestedSrcId || header.activeVersionId || existingVersions[0]?.id;
     const srcVersion = existingVersions.find((v) => v.id === srcId);
-    const srcItems = srcId
-      ? normalizeDocs<any>(await BoqItemModel.find({ boqVersionId: srcId }).sort({ sortOrder: 1 }).lean())
+    if (requestedSrcId && !srcVersion) {
+      throw new HttpError(404, 'Source BOQ version not found for this BOQ');
+    }
+    const srcItems = srcVersion
+      ? normalizeDocs<any>(
+          await BoqItemModel.find({ boqVersionId: srcVersion.id, companyId: u.companyId })
+            .sort({ sortOrder: 1 })
+            .lean()
+        )
       : [];
 
     const created = await runInTransaction(async (session) => {
@@ -935,7 +1038,7 @@ boqRouter.post(
       }
 
       await BoqHeaderModel.updateOne(
-        { _id: id },
+        { _id: header.id, companyId: u.companyId },
         {
           $set: {
             activeVersionId: newVer.id,
@@ -948,7 +1051,7 @@ boqRouter.post(
 
       if (approveAsClientContract && srcVersion && header.projectId) {
         await ProjectModel.updateOne(
-          { _id: header.projectId },
+          { _id: header.projectId, companyId: u.companyId },
           {
             $set: {
               estimatedBudget: srcVersion.totalEstimatedCost,
@@ -1038,6 +1141,7 @@ boqRouter.get(
 // Server-side Measurement Calculation Verification
 boqRouter.post(
   '/measurements/calculate',
+  requirePermission('boq.view'),
   asyncHandler(async (req: AuthRequest, res) => {
     try {
       const calc = calculateBoqRow({
@@ -1108,7 +1212,8 @@ boqRouter.post(
     const { name, projectType = 'Apartment', description = '', items = [] } = req.body;
     if (!name) throw new HttpError(400, 'Template name is required');
     const count = await BoqTemplateModel.countDocuments({ companyId: u.companyId });
-    const code = `TPL-${String(count + 1).padStart(3, '0')}`;
+    const seq = await nextSequenceNumber(u.companyId, 'TPL', 0, count);
+    const code = `TPL-${String(seq).padStart(3, '0')}`;
 
     const created = await runInTransaction(async (session) => {
       const tpl = await createDoc<any>(
@@ -1159,18 +1264,19 @@ boqRouter.post(
   requirePermission('boq.edit'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const { templateId } = req.body;
-    if (!templateId) throw new HttpError(400, 'templateId is required');
+    const templateId = requireStringId(req.body?.templateId, 'templateId');
 
     const header = normalizeDoc<any>(
       await BoqHeaderModel.findOne({ _id: req.params.id, companyId: u.companyId }).lean()
     );
     if (!header || !header.activeVersionId) throw new HttpError(404, 'BOQ not found');
 
-    const [activeVerRaw, tplItemsRaw] = await Promise.all([
+    const [activeVerRaw, tplDoc, tplItemsRaw] = await Promise.all([
       BoqVersionModel.findOne({ _id: header.activeVersionId, companyId: u.companyId }).lean(),
+      BoqTemplateModel.findOne({ _id: templateId, companyId: u.companyId }).select('_id').lean(),
       BoqTemplateItemModel.find({ templateId, companyId: u.companyId }).sort({ sortOrder: 1 }).lean(),
     ]);
+    if (!tplDoc) throw new HttpError(404, 'BOQ template not found');
     const activeVer = normalizeDoc<any>(activeVerRaw);
     if (!activeVer || activeVer.isLocked) {
       throw new HttpError(409, 'Active BOQ version is locked. Clone a revision before applying a template.');
@@ -1241,7 +1347,7 @@ boqRouter.post(
       const nextCost = Number(activeVer.totalEstimatedCost) + addCost;
       const nextSell = Number(activeVer.totalSellingAmount) + addSell;
       await BoqVersionModel.updateOne(
-        { _id: activeVer.id },
+        { _id: activeVer.id, companyId: u.companyId },
         {
           $set: {
             totalEstimatedCost: nextCost.toFixed(4),

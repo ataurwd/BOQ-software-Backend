@@ -14,12 +14,14 @@ import {
   MaterialRateModel,
   AuditLogModel,
   createDoc,
+  nextSequenceNumber,
   normalizeDoc,
   normalizeDocs,
 } from '../../db/models.ts';
 import { runInTransaction, sessionOpt } from '../../db/connection.ts';
 import { AuthRequest, requireAuth, requirePermission } from '../../middleware/auth.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
+import { parseBoundedNumber, parsePagination } from '../../utils/validation.ts';
 import { isExpensePosted } from '../accounting/accounting.helpers.ts';
 
 export const crmRouter = Router();
@@ -30,7 +32,12 @@ crmRouter.get(
   '/clients',
   requirePermission('projects.view'),
   asyncHandler(async (req: AuthRequest, res) => {
-    const rows = await ClientModel.find({ companyId: req.authUser!.companyId }).sort({ createdAt: -1 }).lean();
+    const { limit, skip } = parsePagination(req.query as Record<string, unknown>, { defaultLimit: 250, maxLimit: 500 });
+    const rows = await ClientModel.find({ companyId: req.authUser!.companyId })
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
     res.json(normalizeDocs(rows));
   })
 );
@@ -43,7 +50,8 @@ crmRouter.post(
     const name = String(req.body.name || '').trim();
     if (!name) throw new HttpError(400, 'Client name is required');
     const count = await ClientModel.countDocuments({ companyId: u.companyId });
-    const code = `CL-${String(count + 1).padStart(3, '0')}`;
+    const seq = await nextSequenceNumber(u.companyId, 'CL', 0, count);
+    const code = `CL-${String(seq).padStart(3, '0')}`;
     const created = await createDoc(ClientModel, {
       companyId: u.companyId,
       code,
@@ -97,10 +105,16 @@ crmRouter.post(
     const u = req.authUser!;
     const name = String(req.body.name || '').trim();
     if (!name) throw new HttpError(400, 'Supplier name is required');
+    const openingBalance = parseBoundedNumber(req.body.openingBalance, 'openingBalance', {
+      min: 0,
+      max: 1e12,
+      defaultValue: 0,
+    });
     const count = await SupplierModel.countDocuments({ companyId: u.companyId });
+    const seq = await nextSequenceNumber(u.companyId, 'SUP', 0, count);
     const created = await createDoc(SupplierModel, {
       companyId: u.companyId,
-      code: `SUP-${String(count + 1).padStart(3, '0')}`,
+      code: `SUP-${String(seq).padStart(3, '0')}`,
       name,
       contactPerson: String(req.body.contactPerson || ''),
       phone: String(req.body.phone || ''),
@@ -108,7 +122,7 @@ crmRouter.post(
       address: String(req.body.address || ''),
       category: String(req.body.category || 'Board & Laminate'),
       paymentTerms: String(req.body.paymentTerms || 'Net 30'),
-      openingBalance: String(Number(req.body.openingBalance || 0)),
+      openingBalance: String(openingBalance),
     });
     res.status(201).json(created);
   })
@@ -149,17 +163,23 @@ crmRouter.post(
     const u = req.authUser!;
     const name = String(req.body.name || '').trim();
     if (!name) throw new HttpError(400, 'Contractor name is required');
+    const openingBalance = parseBoundedNumber(req.body.openingBalance, 'openingBalance', {
+      min: 0,
+      max: 1e12,
+      defaultValue: 0,
+    });
     const count = await ContractorModel.countDocuments({ companyId: u.companyId });
+    const seq = await nextSequenceNumber(u.companyId, 'CON', 0, count);
     const created = await createDoc(ContractorModel, {
       companyId: u.companyId,
-      code: `CON-${String(count + 1).padStart(3, '0')}`,
+      code: `CON-${String(seq).padStart(3, '0')}`,
       name,
       specialty: String(req.body.specialty || 'Carpentry & Joinery'),
       phone: String(req.body.phone || ''),
       email: String(req.body.email || ''),
       address: String(req.body.address || ''),
       dailyOrRateInfo: String(req.body.dailyOrRateInfo || ''),
-      openingBalance: String(Number(req.body.openingBalance || 0)),
+      openingBalance: String(openingBalance),
     });
     res.status(201).json(created);
   })

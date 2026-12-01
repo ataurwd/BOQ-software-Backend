@@ -10,6 +10,7 @@ import {
   AuditLogModel,
   createDoc,
   insertManyDocs,
+  nextSequenceNumber,
   normalizeDoc,
   normalizeDocs,
 } from '../../db/models.ts';
@@ -17,6 +18,7 @@ import { runInTransaction, sessionOpt } from '../../db/connection.ts';
 import { CacheKeys, warmCache } from '../../lib/cache.ts';
 import { AuthRequest, requireAuth, requirePermission } from '../../middleware/auth.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
+import { optionalStringId, parseBoundedNumber } from '../../utils/validation.ts';
 
 export const materialsRouter = Router();
 materialsRouter.use(requireAuth);
@@ -92,34 +94,55 @@ materialsRouter.post(
   requirePermission('materials.edit'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
+    const supplierId = optionalStringId(req.body.supplierId, 'supplierId');
+    if (supplierId) {
+      const sup = await SupplierModel.findOne({ _id: supplierId, companyId: u.companyId }).select('_id').lean();
+      if (!sup) throw new HttpError(404, 'Referenced supplier not found');
+    }
     const count = await MaterialModel.countDocuments({ companyId: u.companyId });
-    const code = req.body.code || `MAT-${String(count + 1).padStart(3, '0')}`;
+    const seq = await nextSequenceNumber(u.companyId, 'MAT', 0, count);
+    const code =
+      typeof req.body.code === 'string' && req.body.code.trim()
+        ? req.body.code.trim().slice(0, 64)
+        : `MAT-${String(seq).padStart(3, '0')}`;
 
     const created = await createDoc<any>(MaterialModel, {
       companyId: u.companyId,
       code,
-      name: String(req.body.name || '').trim(),
-      categoryName: String(req.body.categoryName || 'Plywood & Boards'),
-      brand: String(req.body.brand || ''),
-      origin: String(req.body.origin || 'Bangladesh'),
-      grade: String(req.body.grade || 'Standard'),
-      thickness: String(req.body.thickness || ''),
-      specification: String(req.body.specification || ''),
-      unit: String(req.body.unit || 'SFT'),
+      name: String(req.body.name || '').trim().slice(0, 200),
+      categoryName: String(req.body.categoryName || 'Plywood & Boards').slice(0, 100),
+      brand: String(req.body.brand || '').slice(0, 100),
+      origin: String(req.body.origin || 'Bangladesh').slice(0, 100),
+      grade: String(req.body.grade || 'Standard').slice(0, 80),
+      thickness: String(req.body.thickness || '').slice(0, 60),
+      specification: String(req.body.specification || '').slice(0, 500),
+      unit: String(req.body.unit || 'SFT').slice(0, 32),
     });
 
     if (req.body.purchaseRate !== undefined) {
+      const purchaseRate = parseBoundedNumber(req.body.purchaseRate, 'purchaseRate', { min: 0, max: 1e10, defaultValue: 0 });
+      const labourRate = parseBoundedNumber(req.body.labourRate, 'labourRate', { min: 0, max: 1e10, defaultValue: 0 });
+      const installationRate = parseBoundedNumber(req.body.installationRate, 'installationRate', { min: 0, max: 1e10, defaultValue: 0 });
+      const transportCost = parseBoundedNumber(req.body.transportCost, 'transportCost', { min: 0, max: 1e10, defaultValue: 0 });
+      const recommendedSellingRate = parseBoundedNumber(req.body.recommendedSellingRate, 'recommendedSellingRate', {
+        min: 0,
+        max: 1e10,
+        defaultValue: 0,
+      });
+      const minSellingRate = parseBoundedNumber(req.body.minSellingRate, 'minSellingRate', { min: 0, max: 1e10, defaultValue: 0 });
+      const markupPct = parseBoundedNumber(req.body.markupPct, 'markupPct', { min: 0, max: 1000, defaultValue: 25 });
+
       await createDoc(MaterialRateModel, {
         companyId: u.companyId,
         materialId: created.id,
-        supplierId: req.body.supplierId || null,
-        purchaseRate: String(req.body.purchaseRate || 0),
-        labourRate: String(req.body.labourRate || 0),
-        installationRate: String(req.body.installationRate || 0),
-        transportCost: String(req.body.transportCost || 0),
-        recommendedSellingRate: String(req.body.recommendedSellingRate || 0),
-        minSellingRate: String(req.body.minSellingRate || 0),
-        markupPct: String(req.body.markupPct || 25),
+        supplierId,
+        purchaseRate: String(purchaseRate),
+        labourRate: String(labourRate),
+        installationRate: String(installationRate),
+        transportCost: String(transportCost),
+        recommendedSellingRate: String(recommendedSellingRate),
+        minSellingRate: String(minSellingRate),
+        markupPct: String(markupPct),
         effectiveDate: new Date().toISOString().slice(0, 10),
         isPreferred: true,
       });
@@ -135,6 +158,15 @@ materialsRouter.post(
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
     const materialId = req.params.id;
+    const matExists = await MaterialModel.findOne({ _id: materialId, companyId: u.companyId }).select('_id').lean();
+    if (!matExists) throw new HttpError(404, 'Material not found');
+
+    const supplierId = optionalStringId(req.body.supplierId, 'supplierId');
+    if (supplierId) {
+      const sup = await SupplierModel.findOne({ _id: supplierId, companyId: u.companyId }).select('_id').lean();
+      if (!sup) throw new HttpError(404, 'Referenced supplier not found');
+    }
+
     const existingRate = normalizeDoc<any>(
       await MaterialRateModel.findOne({ materialId, companyId: u.companyId }).lean()
     );
@@ -142,18 +174,48 @@ materialsRouter.post(
     const prevPurchase = existingRate?.purchaseRate || '0';
     const prevSelling = existingRate?.recommendedSellingRate || '0';
 
+    const purchaseRate =
+      req.body.purchaseRate !== undefined
+        ? String(parseBoundedNumber(req.body.purchaseRate, 'purchaseRate', { min: 0, max: 1e10 }))
+        : existingRate?.purchaseRate || '0';
+    const labourRate =
+      req.body.labourRate !== undefined
+        ? String(parseBoundedNumber(req.body.labourRate, 'labourRate', { min: 0, max: 1e10 }))
+        : existingRate?.labourRate || '0';
+    const installationRate =
+      req.body.installationRate !== undefined
+        ? String(parseBoundedNumber(req.body.installationRate, 'installationRate', { min: 0, max: 1e10 }))
+        : existingRate?.installationRate || '0';
+    const transportCost =
+      req.body.transportCost !== undefined
+        ? String(parseBoundedNumber(req.body.transportCost, 'transportCost', { min: 0, max: 1e10 }))
+        : existingRate?.transportCost || '0';
+    const recommendedSellingRate =
+      req.body.recommendedSellingRate !== undefined
+        ? String(parseBoundedNumber(req.body.recommendedSellingRate, 'recommendedSellingRate', { min: 0, max: 1e10 }))
+        : existingRate?.recommendedSellingRate || '0';
+    const minSellingRate =
+      req.body.minSellingRate !== undefined
+        ? String(parseBoundedNumber(req.body.minSellingRate, 'minSellingRate', { min: 0, max: 1e10 }))
+        : existingRate?.minSellingRate || '0';
+    const markupPct =
+      req.body.markupPct !== undefined
+        ? String(parseBoundedNumber(req.body.markupPct, 'markupPct', { min: 0, max: 1000 }))
+        : existingRate?.markupPct || '25';
+
     if (existingRate) {
       await MaterialRateModel.updateOne(
-        { _id: existingRate.id },
+        { _id: existingRate.id, companyId: u.companyId },
         {
           $set: {
-            purchaseRate: String(req.body.purchaseRate ?? existingRate.purchaseRate),
-            labourRate: String(req.body.labourRate ?? existingRate.labourRate),
-            installationRate: String(req.body.installationRate ?? existingRate.installationRate ?? 0),
-            transportCost: String(req.body.transportCost ?? existingRate.transportCost ?? 0),
-            recommendedSellingRate: String(req.body.recommendedSellingRate ?? existingRate.recommendedSellingRate),
-            minSellingRate: String(req.body.minSellingRate ?? existingRate.minSellingRate),
-            markupPct: String(req.body.markupPct ?? existingRate.markupPct ?? 25),
+            ...(supplierId !== null ? { supplierId } : {}),
+            purchaseRate,
+            labourRate,
+            installationRate,
+            transportCost,
+            recommendedSellingRate,
+            minSellingRate,
+            markupPct,
             effectiveDate: new Date().toISOString().slice(0, 10),
             updatedAt: new Date(),
           },
@@ -163,14 +225,14 @@ materialsRouter.post(
       await createDoc(MaterialRateModel, {
         companyId: u.companyId,
         materialId,
-        supplierId: req.body.supplierId || null,
-        purchaseRate: String(req.body.purchaseRate || 0),
-        labourRate: String(req.body.labourRate || 0),
-        installationRate: String(req.body.installationRate || 0),
-        transportCost: String(req.body.transportCost || 0),
-        recommendedSellingRate: String(req.body.recommendedSellingRate || 0),
-        minSellingRate: String(req.body.minSellingRate || 0),
-        markupPct: String(req.body.markupPct || 25),
+        supplierId,
+        purchaseRate,
+        labourRate,
+        installationRate,
+        transportCost,
+        recommendedSellingRate,
+        minSellingRate,
+        markupPct,
         effectiveDate: new Date().toISOString().slice(0, 10),
         isPreferred: true,
       });
@@ -180,11 +242,11 @@ materialsRouter.post(
       companyId: u.companyId,
       materialId,
       previousPurchaseRate: prevPurchase,
-      newPurchaseRate: String(req.body.purchaseRate ?? prevPurchase),
+      newPurchaseRate: purchaseRate,
       previousSellingRate: prevSelling,
-      newSellingRate: String(req.body.recommendedSellingRate ?? prevSelling),
+      newSellingRate: recommendedSellingRate,
       changedBy: u.fullName,
-      reason: String(req.body.reason || 'Supplier market rate update'),
+      reason: String(req.body.reason || 'Supplier market rate update').slice(0, 300),
     });
 
     res.json({ ok: true });
@@ -220,7 +282,8 @@ materialsRouter.post(
     const { workCategory, name, outputUnit = 'SFT', description = '', items = [] } = req.body;
     if (!workCategory || !name) throw new HttpError(400, 'Work category and recipe name are required');
     const count = await MaterialRecipeModel.countDocuments({ companyId: u.companyId });
-    const code = `RCP-${String(count + 1).padStart(3, '0')}`;
+    const seq = await nextSequenceNumber(u.companyId, 'RCP', 0, count);
+    const code = `RCP-${String(seq).padStart(3, '0')}`;
 
     const created = await runInTransaction(async (session) => {
       const recipe = await createDoc<any>(
