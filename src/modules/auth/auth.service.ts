@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { Request, Response } from 'express';
+import mongoose from 'mongoose';
 import { z } from 'zod';
 import { env } from '../../config/env.ts';
 import {
@@ -709,6 +710,96 @@ export async function confirmResetPassword(emailRaw: string, codeRaw: string, ne
   return { message: 'Password updated successfully and all previous sessions were signed out.' };
 }
 
+export async function changeOwnPassword(
+  req: Request,
+  res: Response,
+  authUser: {
+    userId: string;
+    uid: string;
+    email: string;
+    fullName: string;
+    companyId: string;
+    companyName: string;
+    roleCode: string;
+    isDemo: boolean;
+    sessionId?: string;
+    membershipTokenVersion: number;
+  },
+  currentPassword: string,
+  newPassword: string
+) {
+  assertStrongPassword(newPassword);
+
+  const userRow = normalizeDoc<any>(
+    await UserModel.findById(authUser.userId).select('passwordHash tokenVersion').lean()
+  );
+  if (!userRow) throw new HttpError(404, 'User account not found');
+
+  if (userRow.passwordHash) {
+    if (!currentPassword) {
+      throw new HttpError(400, 'Current password is required.');
+    }
+    const matches = await verifyPasswordAsync(currentPassword, userRow.passwordHash);
+    if (!matches) {
+      throw new HttpError(401, 'Current password is incorrect.');
+    }
+  }
+
+  const passwordHash = await hashPasswordAsync(newPassword);
+  const nextTokenVersion = Number(userRow.tokenVersion || 1) + 1;
+
+  await Promise.all([
+    UserModel.updateOne(
+      { _id: authUser.userId },
+      {
+        $set: {
+          passwordHash,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          updatedAt: new Date(),
+        },
+        $inc: { tokenVersion: 1 },
+      }
+    ),
+    SessionModel.updateMany(
+      {
+        userId: authUser.userId,
+        revokedAt: null,
+        ...(authUser.sessionId ? { _id: mongoose.trusted({ $ne: authUser.sessionId }) } : {}),
+      },
+      { $set: { revokedAt: new Date() } }
+    ),
+    createDoc(AuditLogModel, {
+      companyId: authUser.companyId,
+      userId: authUser.userId,
+      userEmail: authUser.email,
+      action: 'PASSWORD_CHANGED',
+      entityType: 'user',
+      entityId: authUser.userId,
+    }),
+  ]);
+
+  const accessToken = signJwtToken({
+    userId: authUser.userId,
+    uid: authUser.uid,
+    email: authUser.email,
+    fullName: authUser.fullName,
+    companyId: authUser.companyId,
+    companyName: authUser.companyName,
+    roleCode: authUser.roleCode,
+    isDemo: authUser.isDemo,
+    sid: authUser.sessionId,
+    tv: nextTokenVersion,
+    mtv: authUser.membershipTokenVersion,
+  });
+  const csrfCandidates = parseCookieValues(req, CSRF_COOKIE_NAME);
+  const csrfToken = csrfCandidates[csrfCandidates.length - 1] || generateCsrfToken();
+  setAuthCookies(res, { accessToken, csrfToken, rememberMe: true }, req);
+  warmCache.invalidatePrefix(`authctx:${authUser.userId}:`);
+
+  return { ok: true, message: 'Password updated successfully. Other active sessions were signed out.' };
+}
+
 /** Rotates the HttpOnly refresh cookie and mints a fresh 15-minute access cookie. */
 export async function refreshSessionFromCookie(req: Request, res: Response) {
   const rawRefreshTokens = parseCookieValues(req, REFRESH_COOKIE_NAME);
@@ -835,7 +926,7 @@ export async function revokeSessionOnLogout(req: Request, allSessions = false) {
   if (rawRefreshTokens.length > 0) {
     const hashes = rawRefreshTokens.map((t) => hashOpaqueToken(t));
     await SessionModel.updateMany(
-      { refreshTokenHash: { $in: hashes } },
+      { refreshTokenHash: mongoose.trusted({ $in: hashes }) },
       { $set: { revokedAt: new Date() } }
     );
   }
@@ -918,7 +1009,7 @@ export async function resolveSessionFromRequest(req: Request, res: Response) {
     .filter((id) => id !== requestedCompanyId || !requestedCompanyDoc);
   const extraComps =
     compIdsToFetch.length > 0
-      ? normalizeDocs<any>(await CompanyModel.find({ _id: { $in: compIdsToFetch } }).lean())
+      ? normalizeDocs<any>(await CompanyModel.find({ _id: mongoose.trusted({ $in: compIdsToFetch }) }).lean())
       : [];
   const compMap = new Map<string, any>(extraComps.map((c) => [c.id, c]));
   const reqComp = normalizeDoc<any>(requestedCompanyDoc);
@@ -996,7 +1087,7 @@ export async function loadUserProfileWorkspace(userId: string, companyId: string
   const userRow = normalizeDoc<any>(userDoc);
   const memDocs = normalizeDocs<any>(memRows);
   const compDocs = normalizeDocs<any>(
-    await CompanyModel.find({ _id: { $in: memDocs.map((m) => m.companyId) } })
+    await CompanyModel.find({ _id: mongoose.trusted({ $in: memDocs.map((m) => m.companyId) }) })
       .select('name isDemo')
       .lean()
   );

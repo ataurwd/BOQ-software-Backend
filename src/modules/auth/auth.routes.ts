@@ -16,6 +16,7 @@ import { optionalString } from '../../utils/validation.ts';
 import {
   acceptInviteSchema,
   acceptWorkspaceInvite,
+  changeOwnPassword,
   confirmResetPassword,
   confirmTotpEnrollment,
   createDemoSession,
@@ -273,6 +274,19 @@ authRouter.patch(
 
     warmCache.invalidatePrefix(`authctx:${u.userId}:`);
     res.json({ ok: true });
+  })
+);
+
+authRouter.post(
+  '/change-password',
+  requireAuth,
+  authStrictRateLimit,
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const result = await changeOwnPassword(req, res, u, currentPassword, newPassword);
+    res.json(result);
   })
 );
 

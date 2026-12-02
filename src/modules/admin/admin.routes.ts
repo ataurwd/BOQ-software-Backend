@@ -1,8 +1,10 @@
 import crypto from 'crypto';
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { env } from '../../config/env.ts';
 import {
   RoleModel,
+  PermissionModel,
   ExpenseCategoryModel,
   SystemDefaultModel,
   CompanyMembershipModel,
@@ -22,7 +24,17 @@ import {
 import { CacheKeys, warmCache } from '../../lib/cache.ts';
 import { sendTransactionalEmail } from '../../lib/mailer.ts';
 import { hashOpaqueToken } from '../../lib/totp.ts';
-import { AuthRequest, requireAuth, requirePermission } from '../../middleware/auth.ts';
+import {
+  AuthRequest,
+  CSRF_COOKIE_NAME,
+  generateCsrfToken,
+  hashPasswordAsync,
+  parseCookieValues,
+  requireAuth,
+  requirePermission,
+  setAuthCookies,
+  signJwtToken,
+} from '../../middleware/auth.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
 import { canAssignRole, getRoleRank, hasPermission, isAdminRole, parseRolePermissions } from '../../utils/rbac.ts';
 import {
@@ -32,6 +44,7 @@ import {
   sanitizeHttpUrl,
   sanitizeLogoUrl,
 } from '../../utils/validation.ts';
+import { assertStrongPassword } from '../auth/auth.service.ts';
 
 export const adminRouter = Router();
 adminRouter.use(requireAuth);
@@ -44,15 +57,30 @@ adminRouter.get(
   asyncHandler(async (_req, res) => {
     const roles = await warmCache.getOrSet(CacheKeys.allRoles(), 120_000, async () => {
       const roleDocs = normalizeDocs<any>(await RoleModel.find({}).lean());
-      return roleDocs.map((r) => ({
-        code: r.code,
-        name: r.name,
-        description: r.description || '',
-        permissions: parseRolePermissions(r.permissionsJson),
-      }));
+      return roleDocs
+        .map((r) => ({
+          code: r.code,
+          name: r.name,
+          description: r.description || '',
+          rank: getRoleRank(r.code),
+          permissions: parseRolePermissions(r.permissionsJson),
+        }))
+        .sort((a, b) => b.rank - a.rank);
     });
     res.setHeader('Cache-Control', 'private, max-age=60');
     res.json(roles);
+  })
+);
+
+adminRouter.get(
+  '/permissions',
+  requirePermission('users.manage'),
+  asyncHandler(async (_req, res) => {
+    const perms = normalizeDocs<any>(
+      await PermissionModel.find({}).select('code module action description').sort({ module: 1, code: 1 }).lean()
+    );
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.json(perms);
   })
 );
 
@@ -62,7 +90,7 @@ adminRouter.get(
     const u = req.authUser!;
     const rows = await warmCache.getOrSet(CacheKeys.expenseCategories(u.companyId), 60_000, async () =>
       normalizeDocs<any>(
-        await ExpenseCategoryModel.find({ companyId: u.companyId, isActive: { $ne: false } })
+        await ExpenseCategoryModel.find({ companyId: u.companyId, isActive: mongoose.trusted({ $ne: false }) })
           .sort({ code: 1 })
           .lean()
       )
@@ -94,33 +122,190 @@ adminRouter.get(
   requirePermission('users.manage'),
   asyncHandler(async (req: AuthRequest, res) => {
     const u = req.authUser!;
-    const memRows = normalizeDocs<any>(await CompanyMembershipModel.find({ companyId: u.companyId }).lean());
+    const memRows = normalizeDocs<any>(
+      await CompanyMembershipModel.find({ companyId: u.companyId }).sort({ createdAt: 1 }).lean()
+    );
     const userDocs = normalizeDocs<any>(
-      await UserModel.find({ _id: { $in: memRows.map((m) => m.userId) } })
-        .select('email fullName phone lastLoginAt')
+      await UserModel.find({ _id: mongoose.trusted({ $in: memRows.map((m) => m.userId) }) })
+        .select('email username fullName phone isActive twoFactorEnabled lockedUntil passwordHash lastLoginAt')
         .lean()
     );
     const userMap = new Map(userDocs.map((usr) => [usr.id, usr]));
+    const now = new Date();
 
     const rows = memRows
       .map((m) => {
         const usr = userMap.get(m.userId);
         if (!usr) return null;
+        const isLocked = Boolean(usr.lockedUntil && new Date(usr.lockedUntil) > now);
         return {
           membershipId: m.id,
           userId: usr.id,
           email: usr.email,
+          username: usr.username || '',
           fullName: usr.fullName,
-          phone: usr.phone,
+          phone: usr.phone || '',
           roleCode: m.roleCode,
-          department: m.department,
+          department: m.department || 'General',
           status: m.status,
+          isActive: Boolean(usr.isActive),
+          twoFactorEnabled: Boolean(usr.twoFactorEnabled),
+          isLocked,
+          lockedUntil: isLocked ? usr.lockedUntil : null,
+          hasPassword: Boolean(usr.passwordHash),
           lastLoginAt: usr.lastLoginAt,
+          joinedAt: m.joinedAt || m.createdAt,
+          isSelf: usr.id === u.userId,
+          canManage: getRoleRank(m.roleCode) <= getRoleRank(u.roleCode),
         };
       })
       .filter(Boolean);
 
     res.json(rows);
+  })
+);
+
+/**
+ * Directly provisions a new company user with an initial password and assigned RBAC role.
+ * Enforces strict tenant isolation: never overwrites credentials of an account owned by another tenant.
+ */
+adminRouter.post(
+  '/users',
+  requirePermission('users.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const rawEmail = optionalString(req.body?.email, 'email', 200).toLowerCase();
+    const fullName = optionalString(req.body?.fullName, 'fullName', 100);
+    const rawUsername = optionalString(req.body?.username, 'username', 64).toLowerCase();
+    const phone = optionalString(req.body?.phone, 'phone', 40);
+    const roleCode = optionalString(req.body?.roleCode, 'roleCode', 64, 'estimator') || 'estimator';
+    const department = optionalString(req.body?.department, 'department', 100, 'General') || 'General';
+    const status = assertEnum(req.body?.status, ['active', 'inactive', 'suspended'] as const, 'status', 'active');
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      throw new HttpError(400, 'Please enter a valid email address.');
+    }
+    if (!fullName || fullName.length < 2) {
+      throw new HttpError(400, 'Full name must be at least 2 characters.');
+    }
+    assertStrongPassword(password);
+
+    const roleDoc = await RoleModel.findOne({ code: roleCode }).select('_id code name').lean();
+    if (!roleDoc) {
+      throw new HttpError(400, `Unknown role code "${roleCode}"`);
+    }
+    if (!canAssignRole(u.roleCode, roleCode)) {
+      throw new HttpError(403, `Your role "${u.roleCode}" cannot assign role "${roleCode}"`);
+    }
+
+    const existingUser = normalizeDoc<any>(await UserModel.findOne({ email: rawEmail }).select('_id').lean());
+    if (existingUser) {
+      const sameCompanyMem = await CompanyMembershipModel.findOne({
+        companyId: u.companyId,
+        userId: existingUser.id,
+      })
+        .select('_id')
+        .lean();
+      if (sameCompanyMem) {
+        throw new HttpError(409, 'A user with this email already belongs to your company workspace.');
+      }
+      throw new HttpError(
+        409,
+        'An account with this email already exists on BOQ WIZ. Use "Invite Employee" so they can join with their existing credentials.'
+      );
+    }
+
+    let username = rawUsername
+      ? rawUsername.replace(/[^a-z0-9._-]/g, '')
+      : rawEmail.split('@')[0].replace(/[^a-z0-9._-]/g, '') || 'user';
+    if (rawUsername) {
+      if (username.length < 2) {
+        throw new HttpError(400, 'Username must be at least 2 alphanumeric characters (letters, digits, ., _, -).');
+      }
+      const usernameClash = await UserModel.findOne({
+        $or: [{ username }, { email: username }],
+      })
+        .select('_id')
+        .lean();
+      if (usernameClash) {
+        throw new HttpError(409, `Username "${username}" is already taken. Please choose another.`);
+      }
+    } else {
+      const usernameClash = await UserModel.findOne({ username }).select('_id').lean();
+      if (usernameClash) {
+        username = `${username}_${crypto.randomBytes(2).toString('hex')}`;
+      }
+    }
+
+    const passwordHash = await hashPasswordAsync(password);
+    const createdUser = await createDoc<any>(UserModel, {
+      uid: `local-${crypto.randomUUID()}`,
+      email: rawEmail,
+      username,
+      fullName,
+      phone,
+      passwordHash,
+      emailVerified: true,
+      isActive: true,
+      tokenVersion: 1,
+    });
+
+    const [membership] = await Promise.all([
+      createDoc<any>(CompanyMembershipModel, {
+        companyId: u.companyId,
+        userId: createdUser.id,
+        roleCode,
+        department,
+        status,
+        invitedBy: u.userId,
+        tokenVersion: 1,
+      }),
+      CompanyInviteModel.updateMany(
+        { companyId: u.companyId, email: rawEmail, status: 'pending' },
+        { $set: { status: 'accepted' } }
+      ),
+      createDoc(ActivityHistoryModel, {
+        companyId: u.companyId,
+        userId: u.userId,
+        userName: u.fullName,
+        actionType: 'USER_CREATED',
+        title: `Created team account for ${fullName}`,
+        details: `${rawEmail} assigned role ${roleCode} (${department}).`,
+      }),
+    ]);
+
+    await createDoc(AuditLogModel, {
+      companyId: u.companyId,
+      userId: u.userId,
+      userEmail: u.email,
+      action: 'USER_CREATED',
+      entityType: 'company_membership',
+      entityId: membership.id,
+      newValueJson: { email: rawEmail, username, roleCode, department, status },
+    });
+
+    warmCache.invalidate(CacheKeys.demoMeta());
+    res.status(201).json({
+      membershipId: membership.id,
+      userId: createdUser.id,
+      email: createdUser.email,
+      username: createdUser.username,
+      fullName: createdUser.fullName,
+      phone: createdUser.phone || '',
+      roleCode: membership.roleCode,
+      department: membership.department,
+      status: membership.status,
+      isActive: true,
+      twoFactorEnabled: false,
+      isLocked: false,
+      lockedUntil: null,
+      hasPassword: true,
+      lastLoginAt: null,
+      joinedAt: membership.joinedAt || membership.createdAt,
+      isSelf: false,
+      canManage: true,
+    });
   })
 );
 
@@ -283,7 +468,7 @@ adminRouter.patch(
         companyId: u.companyId,
         roleCode: 'owner',
         status: 'active',
-        _id: { $ne: target.id },
+        _id: mongoose.trusted({ $ne: target.id }),
       });
       if (otherOwners === 0) {
         throw new HttpError(400, 'Cannot demote or suspend the last active company owner.');
@@ -319,6 +504,302 @@ adminRouter.patch(
     warmCache.invalidatePrefix(`authctx:${target.userId}:`);
     warmCache.invalidate(CacheKeys.demoMeta());
     res.json({ ok: true });
+  })
+);
+
+/**
+ * Updates a company team member's profile details, department, RBAC role, status, or lockout state.
+ */
+adminRouter.patch(
+  '/users/:membershipId',
+  requirePermission('users.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const target = normalizeDoc<any>(
+      await CompanyMembershipModel.findOne({ _id: req.params.membershipId, companyId: u.companyId }).lean()
+    );
+    if (!target) throw new HttpError(404, 'Team member not found');
+
+    if (getRoleRank(target.roleCode) > getRoleRank(u.roleCode)) {
+      throw new HttpError(403, 'You cannot modify a member with a higher privilege role.');
+    }
+
+    const userRow = normalizeDoc<any>(
+      await UserModel.findById(target.userId)
+        .select('email username fullName phone lockedUntil failedLoginAttempts')
+        .lean()
+    );
+    if (!userRow) throw new HttpError(404, 'User account not found');
+
+    const nextRoleCode =
+      req.body?.roleCode !== undefined
+        ? optionalString(req.body.roleCode, 'roleCode', 64)
+        : target.roleCode;
+    const nextDepartment =
+      req.body?.department !== undefined
+        ? optionalString(req.body.department, 'department', 100, 'General') || 'General'
+        : target.department;
+    const nextStatus = assertEnum(
+      req.body?.status,
+      ['active', 'inactive', 'suspended'] as const,
+      'status',
+      target.status as 'active' | 'inactive' | 'suspended'
+    );
+
+    const roleDoc = await RoleModel.findOne({ code: nextRoleCode }).select('_id code').lean();
+    if (!roleDoc) {
+      throw new HttpError(400, `Unknown role code "${nextRoleCode}"`);
+    }
+    if (!canAssignRole(u.roleCode, nextRoleCode)) {
+      throw new HttpError(403, `Your role "${u.roleCode}" cannot assign role "${nextRoleCode}"`);
+    }
+
+    if (target.userId === u.userId && nextStatus !== 'active') {
+      throw new HttpError(400, 'You cannot suspend or deactivate your own active account.');
+    }
+
+    // Protect the last remaining active owner from demotion or suspension
+    const wasActiveOwner = target.roleCode === 'owner' && target.status === 'active';
+    const willBeActiveOwner = nextRoleCode === 'owner' && nextStatus === 'active';
+    if (wasActiveOwner && !willBeActiveOwner) {
+      const otherOwners = await CompanyMembershipModel.countDocuments({
+        companyId: u.companyId,
+        roleCode: 'owner',
+        status: 'active',
+        _id: mongoose.trusted({ $ne: target.id }),
+      });
+      if (otherOwners === 0) {
+        throw new HttpError(400, 'Cannot demote or suspend the last active company owner.');
+      }
+    }
+
+    const wantsFullName = req.body?.fullName !== undefined;
+    const wantsPhone = req.body?.phone !== undefined;
+    const wantsUsername = req.body?.username !== undefined;
+    const wantsUnlock = req.body?.unlockAccount === true;
+    const userUpdates: Record<string, any> = {};
+
+    if (wantsFullName) {
+      const nextFullName = optionalString(req.body.fullName, 'fullName', 100);
+      if (nextFullName.length < 2) {
+        throw new HttpError(400, 'Full name must be at least 2 characters.');
+      }
+      if (nextFullName !== userRow.fullName) {
+        userUpdates.fullName = nextFullName;
+      }
+    }
+    if (wantsPhone) {
+      const nextPhone = optionalString(req.body.phone, 'phone', 40);
+      if (nextPhone !== (userRow.phone || '')) {
+        userUpdates.phone = nextPhone;
+      }
+    }
+    if (wantsUsername) {
+      const cleaned = optionalString(req.body.username, 'username', 64)
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]/g, '');
+      if (cleaned.length < 2) {
+        throw new HttpError(400, 'Username must be at least 2 alphanumeric characters (letters, digits, ., _, -).');
+      }
+      if (cleaned !== (userRow.username || '').toLowerCase()) {
+        const clash = await UserModel.findOne({
+          _id: mongoose.trusted({ $ne: target.userId }),
+          $or: [{ username: cleaned }, { email: cleaned }],
+        })
+          .select('_id')
+          .lean();
+        if (clash) {
+          throw new HttpError(409, `Username "${cleaned}" is already in use.`);
+        }
+        userUpdates.username = cleaned;
+      }
+    }
+    if (wantsUnlock) {
+      userUpdates.failedLoginAttempts = 0;
+      userUpdates.lockedUntil = null;
+    }
+
+    if (Object.keys(userUpdates).length > 0 && target.userId !== u.userId) {
+      const otherMemberships = await CompanyMembershipModel.countDocuments({
+        userId: target.userId,
+        companyId: mongoose.trusted({ $ne: u.companyId }),
+      });
+      if (otherMemberships > 0) {
+        throw new HttpError(
+          403,
+          'This user belongs to multiple company workspaces. Personal profile fields can only be updated by the user directly.'
+        );
+      }
+    }
+
+    const roleOrStatusChanged = nextRoleCode !== target.roleCode || nextStatus !== target.status;
+    const ops: Array<Promise<unknown>> = [
+      CompanyMembershipModel.updateOne(
+        { _id: target.id, companyId: u.companyId },
+        {
+          $set: { roleCode: nextRoleCode, department: nextDepartment, status: nextStatus },
+          ...(roleOrStatusChanged ? { $inc: { tokenVersion: 1 } } : {}),
+        }
+      ),
+    ];
+
+    if (Object.keys(userUpdates).length > 0) {
+      ops.push(
+        UserModel.updateOne(
+          { _id: target.userId },
+          { $set: { ...userUpdates, updatedAt: new Date() } }
+        )
+      );
+    }
+
+    if (nextStatus !== 'active') {
+      ops.push(
+        SessionModel.updateMany(
+          { userId: target.userId, companyId: u.companyId, revokedAt: null },
+          { $set: { revokedAt: new Date() } }
+        )
+      );
+    }
+
+    await Promise.all(ops);
+
+    await createDoc(AuditLogModel, {
+      companyId: u.companyId,
+      userId: u.userId,
+      userEmail: u.email,
+      action: 'USER_UPDATED',
+      entityType: 'company_membership',
+      entityId: target.id,
+      oldValueJson: {
+        roleCode: target.roleCode,
+        department: target.department,
+        status: target.status,
+      },
+      newValueJson: {
+        roleCode: nextRoleCode,
+        department: nextDepartment,
+        status: nextStatus,
+        ...(wantsUnlock ? { unlocked: true } : {}),
+      },
+    });
+
+    warmCache.invalidatePrefix(`authctx:${target.userId}:`);
+    warmCache.invalidate(CacheKeys.demoMeta());
+    res.json({ ok: true });
+  })
+);
+
+/**
+ * Allows a company admin to directly set or reset a team member's password and revoke active sessions.
+ * Enforces role hierarchy and blocks cross-tenant password resets on multi-workspace accounts.
+ */
+adminRouter.patch(
+  '/users/:membershipId/password',
+  requirePermission('users.manage'),
+  asyncHandler(async (req: AuthRequest, res) => {
+    const u = req.authUser!;
+    const target = normalizeDoc<any>(
+      await CompanyMembershipModel.findOne({ _id: req.params.membershipId, companyId: u.companyId }).lean()
+    );
+    if (!target) throw new HttpError(404, 'Team member not found');
+
+    if (getRoleRank(target.roleCode) > getRoleRank(u.roleCode)) {
+      throw new HttpError(403, 'You cannot reset the password of a member with a higher privilege role.');
+    }
+
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    assertStrongPassword(newPassword);
+
+    const isSelf = target.userId === u.userId;
+    if (!isSelf) {
+      const otherMemberships = await CompanyMembershipModel.countDocuments({
+        userId: target.userId,
+        companyId: mongoose.trusted({ $ne: u.companyId }),
+      });
+      if (otherMemberships > 0) {
+        throw new HttpError(
+          403,
+          'This user belongs to multiple company workspaces. They must reset their password via their own account.'
+        );
+      }
+    }
+
+    const userRow = normalizeDoc<any>(
+      await UserModel.findById(target.userId).select('uid email fullName tokenVersion').lean()
+    );
+    if (!userRow) throw new HttpError(404, 'User account not found');
+
+    const revokeSessions = req.body?.revokeSessions !== false;
+    const passwordHash = await hashPasswordAsync(newPassword);
+    const nextTokenVersion = Number(userRow.tokenVersion || 1) + (revokeSessions ? 1 : 0);
+
+    const ops: Array<Promise<unknown>> = [
+      UserModel.updateOne(
+        { _id: target.userId },
+        {
+          $set: {
+            passwordHash,
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+            resetToken: '',
+            resetTokenHash: '',
+            resetTokenExpiresAt: null,
+            resetTokenAttempts: 0,
+            updatedAt: new Date(),
+          },
+          ...(revokeSessions ? { $inc: { tokenVersion: 1 } } : {}),
+        }
+      ),
+    ];
+
+    if (revokeSessions) {
+      ops.push(
+        SessionModel.updateMany(
+          {
+            userId: target.userId,
+            revokedAt: null,
+            ...(isSelf && u.sessionId ? { _id: mongoose.trusted({ $ne: u.sessionId }) } : {}),
+          },
+          { $set: { revokedAt: new Date() } }
+        )
+      );
+    }
+
+    await Promise.all(ops);
+
+    // If the admin updated their own password, immediately re-issue their access cookie with the new tokenVersion
+    // so their active session continues smoothly while other devices are revoked.
+    if (isSelf && revokeSessions) {
+      const accessToken = signJwtToken({
+        userId: u.userId,
+        uid: u.uid,
+        email: u.email,
+        fullName: u.fullName,
+        companyId: u.companyId,
+        companyName: u.companyName,
+        roleCode: u.roleCode,
+        isDemo: u.isDemo,
+        sid: u.sessionId,
+        tv: nextTokenVersion,
+        mtv: u.membershipTokenVersion,
+      });
+      const csrfCandidates = parseCookieValues(req, CSRF_COOKIE_NAME);
+      const csrfToken = csrfCandidates[csrfCandidates.length - 1] || generateCsrfToken();
+      setAuthCookies(res, { accessToken, csrfToken, rememberMe: true }, req);
+    }
+
+    await createDoc(AuditLogModel, {
+      companyId: u.companyId,
+      userId: u.userId,
+      userEmail: u.email,
+      action: 'USER_PASSWORD_RESET',
+      entityType: 'user',
+      entityId: target.userId,
+      newValueJson: { targetEmail: userRow.email, revokeSessions, selfChange: isSelf },
+    });
+
+    warmCache.invalidatePrefix(`authctx:${target.userId}:`);
+    res.json({ ok: true, sessionsRevoked: revokeSessions });
   })
 );
 
@@ -554,7 +1035,7 @@ adminRouter.delete(
         companyId: u.companyId,
         roleCode: 'owner',
         status: 'active',
-        _id: { $ne: target.id },
+        _id: mongoose.trusted({ $ne: target.id }),
       });
       if (otherOwners === 0) {
         throw new HttpError(400, 'Cannot remove the last active company owner.');
