@@ -79,8 +79,7 @@ const rawJwtSecret = process.env.JWT_SECRET?.trim() || process.env.SESSION_SECRE
 const resolvedSecret = resolveJwtSecret(rawJwtSecret, nodeEnv);
 
 const rawDemoMode = process.env.ENABLE_DEMO_MODE?.trim().toLowerCase();
-const enableDemoMode =
-  rawDemoMode === 'true' ? true : rawDemoMode === 'false' ? false : !isProduction;
+const enableDemoMode = rawDemoMode === 'true';
 
 const rawCookieSameSite = (process.env.COOKIE_SAME_SITE?.trim().toLowerCase() || 'lax') as
   | 'lax'
