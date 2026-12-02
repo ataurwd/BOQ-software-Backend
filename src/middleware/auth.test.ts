@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import jwt from 'jsonwebtoken';
-import { signJwtToken, verifyJwtToken, hashPassword, verifyPassword } from './auth.ts';
+import {
+  CSRF_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  signJwtToken,
+  verifyJwtToken,
+  verifyCsrfForCookieAuth,
+  parseCookieValues,
+  hashPassword,
+  verifyPassword,
+} from './auth.ts';
 import { warmCache } from '../lib/cache.ts';
 import { hasPermission, isAdminRole } from '../utils/rbac.ts';
 
@@ -91,4 +100,43 @@ test('isAdminRole and hasPermission grant full delete/admin override to admin ro
   assert.equal(hasPermission([], 'users.manage', 'super_admin'), true);
   assert.equal(hasPermission(['boq.view'], 'projects.edit', 'estimator'), false);
   assert.equal(hasPermission(['boq.view'], 'boq.view', 'estimator'), true);
+});
+
+test('parseCookieValues and verifyCsrfForCookieAuth handle duplicate shadowed cookies safely', () => {
+  const expiredToken = signJwtToken(
+    {
+      userId: 'user-old',
+      uid: 'uid-old',
+      email: 'old@company.com',
+      companyId: 'comp-1',
+      roleCode: 'owner',
+      isDemo: true,
+    },
+    -60
+  );
+  const validToken = signJwtToken({
+    userId: 'user-new',
+    uid: 'uid-new',
+    email: 'new@company.com',
+    companyId: 'comp-1',
+    roleCode: 'owner',
+    isDemo: true,
+  });
+
+  const req: any = {
+    method: 'POST',
+    headers: {
+      origin: 'http://localhost:5173',
+      host: 'localhost:5000',
+      'x-requested-with': 'BOQWIZ',
+      'x-csrf-token': 'fresh-csrf-token',
+      cookie: `${SESSION_COOKIE_NAME}=${expiredToken}; ${SESSION_COOKIE_NAME}=${validToken}; ${CSRF_COOKIE_NAME}=stale-csrf-token; ${CSRF_COOKIE_NAME}=fresh-csrf-token`,
+    },
+  };
+
+  const sessionValues = parseCookieValues(req, SESSION_COOKIE_NAME);
+  assert.equal(sessionValues.length, 2);
+  assert.equal(verifyJwtToken(sessionValues[0]), null);
+  assert.equal(verifyJwtToken(sessionValues[1])?.userId, 'user-new');
+  assert.equal(verifyCsrfForCookieAuth(req), true);
 });

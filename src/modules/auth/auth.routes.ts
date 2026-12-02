@@ -10,7 +10,7 @@ import {
   clearSessionCookie,
   isAllowedRequestOrigin,
 } from '../../middleware/auth.ts';
-import { authSensitiveRateLimit, authStrictRateLimit } from '../../middleware/rateLimit.ts';
+import { authRefreshRateLimit, authSensitiveRateLimit, authStrictRateLimit } from '../../middleware/rateLimit.ts';
 import { asyncHandler, HttpError } from '../../middleware/errorHandler.ts';
 import { optionalString } from '../../utils/validation.ts';
 import {
@@ -205,7 +205,7 @@ authRouter.post(
 
 authRouter.post(
   '/refresh',
-  authStrictRateLimit,
+  authRefreshRateLimit,
   asyncHandler(async (req, res) => {
     if (!isAllowedRequestOrigin(req) || req.headers['x-requested-with'] !== 'BOQWIZ') {
       throw new HttpError(403, 'Cross-site refresh rejected');

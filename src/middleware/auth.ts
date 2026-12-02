@@ -155,25 +155,36 @@ export function verify2FaChallengeToken(token: string): { userId: string; rememb
   }
 }
 
-/** Verifies and decodes an HS256 access JWT token cleanly without network calls. */
-export function verifyJwtToken(token: string): JwtClaims | null {
+/** Verifies and decodes an HS256 access JWT token, returning a diagnostic reason on failure. */
+function verifyJwtTokenDetailed(token: string): { claims: JwtClaims | null; reason?: string } {
   try {
     const decoded = jwt.verify(token, env.jwtSecret, {
       algorithms: ['HS256'],
       issuer: env.jwtIssuer,
       audience: env.jwtAudience,
     }) as jwt.JwtPayload & JwtClaims;
-    if (decoded.purpose && decoded.purpose !== 'access') return null;
+    if (decoded.purpose && decoded.purpose !== 'access') {
+      return { claims: null, reason: `unexpected purpose (${decoded.purpose})` };
+    }
     const userId = decoded.userId || decoded.sub;
-    if (!userId || !decoded.companyId) return null;
+    if (!userId || !decoded.companyId) {
+      return { claims: null, reason: 'missing userId or companyId claim' };
+    }
     return {
-      ...decoded,
-      userId,
-      sub: userId,
+      claims: {
+        ...decoded,
+        userId,
+        sub: userId,
+      },
     };
-  } catch {
-    return null;
+  } catch (err: any) {
+    return { claims: null, reason: err?.name ? `${err.name}: ${err.message}` : 'invalid token' };
   }
+}
+
+/** Verifies and decodes an HS256 access JWT token cleanly without network calls. */
+export function verifyJwtToken(token: string): JwtClaims | null {
+  return verifyJwtTokenDetailed(token).claims;
 }
 
 export async function getCachedRoleInfo(
@@ -237,23 +248,31 @@ export async function loadAuthContext(
   );
 }
 
-export function parseCookie(req: Request, name: string): string | null {
+export function parseCookieValues(req: Request, name: string): string[] {
   const header = req.headers.cookie;
-  if (!header) return null;
+  if (!header) return [];
+  const values: string[] = [];
   const cookies = header.split(';');
   for (const c of cookies) {
     const idx = c.indexOf('=');
     if (idx === -1) continue;
     const k = c.slice(0, idx).trim();
     if (k === name) {
+      const raw = c.slice(idx + 1).trim();
+      if (!raw) continue;
       try {
-        return decodeURIComponent(c.slice(idx + 1).trim());
+        values.push(decodeURIComponent(raw));
       } catch {
-        return c.slice(idx + 1).trim();
+        values.push(raw);
       }
     }
   }
-  return null;
+  return values;
+}
+
+export function parseCookie(req: Request, name: string): string | null {
+  const values = parseCookieValues(req, name);
+  return values.length > 0 ? values[0] : null;
 }
 
 function isSecureContext(req?: Request): boolean {
@@ -329,6 +348,9 @@ export function setAuthCookies(
     );
   }
 
+  // Expire any stale /api-scoped session cookie that could take path precedence over Path=/
+  cookies.push(formatCookie(SESSION_COOKIE_NAME, '', { path: '/api', maxAge: 0, httpOnly: true, secure }));
+
   res.setHeader('Set-Cookie', cookies);
 }
 
@@ -340,8 +362,13 @@ export function clearSessionCookie(res: Response, req?: Request) {
   const secure = isSecureContext(req);
   res.setHeader('Set-Cookie', [
     formatCookie(SESSION_COOKIE_NAME, '', { path: '/', maxAge: 0, httpOnly: true, secure }),
+    formatCookie(SESSION_COOKIE_NAME, '', { path: '/api', maxAge: 0, httpOnly: true, secure }),
     formatCookie(REFRESH_COOKIE_NAME, '', { path: '/api', maxAge: 0, httpOnly: true, secure }),
     formatCookie(CSRF_COOKIE_NAME, '', { path: '/', maxAge: 0, httpOnly: true, secure }),
+    // Also clear any legacy Partitioned cookies from earlier versions so they cannot shadow new sessions
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`,
+    `${CSRF_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`,
+    `${REFRESH_COOKIE_NAME}=; Path=/api; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`,
   ]);
   if (secure) {
     res.setHeader('Clear-Site-Data', '"cookies", "storage"');
@@ -411,33 +438,37 @@ export function verifyCsrfForCookieAuth(req: Request): boolean {
   if (!isAllowedRequestOrigin(req)) return false;
 
   // 3. Cryptographic double-submit CSRF token verification (HttpOnly cookie vs header)
-  const csrfCookie = parseCookie(req, CSRF_COOKIE_NAME);
+  // Check all matching cookies in case an older Partitioned or differently-scoped cookie shadows the active one.
+  const csrfCookies = parseCookieValues(req, CSRF_COOKIE_NAME);
   const csrfHeader = typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'].trim() : '';
-  if (!csrfCookie || !csrfHeader) return false;
+  if (csrfCookies.length === 0 || !csrfHeader) return false;
 
-  const cookieBuf = Buffer.from(csrfCookie, 'utf8');
   const headerBuf = Buffer.from(csrfHeader, 'utf8');
-  if (cookieBuf.length !== headerBuf.length) return false;
-  return crypto.timingSafeEqual(cookieBuf, headerBuf);
+  return csrfCookies.some((csrfCookie) => {
+    const cookieBuf = Buffer.from(csrfCookie, 'utf8');
+    if (cookieBuf.length !== headerBuf.length) return false;
+    return crypto.timingSafeEqual(cookieBuf, headerBuf);
+  });
 }
 
 export const requireAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const authHeader = req.headers.authorization;
-    let bearerToken = '';
+    let candidateTokens: string[] = [];
     let usedCookie = false;
 
     if (authHeader && authHeader.startsWith('Bearer ')) {
-      bearerToken = authHeader.slice(7).trim();
+      const token = authHeader.slice(7).trim();
+      if (token) candidateTokens = [token];
     } else {
-      const cookieToken = parseCookie(req, SESSION_COOKIE_NAME);
-      if (cookieToken) {
-        bearerToken = cookieToken;
+      const cookieTokens = parseCookieValues(req, SESSION_COOKIE_NAME);
+      if (cookieTokens.length > 0) {
+        candidateTokens = cookieTokens;
         usedCookie = true;
       }
     }
 
-    if (!bearerToken) {
+    if (candidateTokens.length === 0) {
       return res.status(401).json({ error: 'Authentication required' });
     }
 
@@ -445,8 +476,24 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       return res.status(403).json({ error: 'Cross-site request rejected (CSRF validation failed)' });
     }
 
-    const jwtClaims = verifyJwtToken(bearerToken);
+    let jwtClaims: JwtClaims | null = null;
+    const failureReasons: string[] = [];
+    for (const candidate of candidateTokens) {
+      const result = verifyJwtTokenDetailed(candidate);
+      if (result.claims) {
+        jwtClaims = result.claims;
+        break;
+      }
+      if (result.reason) failureReasons.push(result.reason);
+    }
+
     if (!jwtClaims) {
+      if (!env.isProduction && !env.isTest) {
+        console.warn(
+          `[BOQ WIZ] Auth rejected on ${req.method} ${req.originalUrl?.split('?')[0] || req.path} ` +
+            `(source=${usedCookie ? 'cookie' : 'bearer'}, candidates=${candidateTokens.length}, reasons=${failureReasons.join('; ')})`
+        );
+      }
       return res.status(401).json({ error: 'Session expired or invalid credentials' });
     }
 

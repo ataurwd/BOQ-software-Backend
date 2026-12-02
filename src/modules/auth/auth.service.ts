@@ -33,12 +33,13 @@ import {
 } from '../../lib/totp.ts';
 import {
   CSRF_COOKIE_NAME,
+  JwtClaims,
   REFRESH_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   generateCsrfToken,
   getCachedRoleInfo,
   hashPasswordAsync,
-  parseCookie,
+  parseCookieValues,
   setAuthCookies,
   sign2FaChallengeToken,
   signJwtToken,
@@ -710,12 +711,21 @@ export async function confirmResetPassword(emailRaw: string, codeRaw: string, ne
 
 /** Rotates the HttpOnly refresh cookie and mints a fresh 15-minute access cookie. */
 export async function refreshSessionFromCookie(req: Request, res: Response) {
-  const rawRefresh = parseCookie(req, REFRESH_COOKIE_NAME);
-  if (!rawRefresh) return null;
+  const rawRefreshTokens = parseCookieValues(req, REFRESH_COOKIE_NAME);
+  if (rawRefreshTokens.length === 0) return null;
 
-  const refreshHash = hashOpaqueToken(rawRefresh);
-  const existing = normalizeDoc<any>(await SessionModel.findOne({ refreshTokenHash: refreshHash }).lean());
-  if (!existing || existing.revokedAt || new Date(existing.expiresAt) < new Date()) {
+  let existing: any = null;
+  let refreshHash = '';
+  for (const rawRefresh of rawRefreshTokens) {
+    const candidateHash = hashOpaqueToken(rawRefresh);
+    const found = normalizeDoc<any>(await SessionModel.findOne({ refreshTokenHash: candidateHash }).lean());
+    if (found && !found.revokedAt && new Date(found.expiresAt) >= new Date()) {
+      existing = found;
+      refreshHash = candidateHash;
+      break;
+    }
+  }
+  if (!existing) {
     return null;
   }
 
@@ -764,7 +774,8 @@ export async function refreshSessionFromCookie(req: Request, res: Response) {
     mtv: Number(memRow.tokenVersion || 1),
   });
 
-  const existingCsrf = parseCookie(req, CSRF_COOKIE_NAME) || generateCsrfToken();
+  const csrfCandidates = parseCookieValues(req, CSRF_COOKIE_NAME);
+  const existingCsrf = csrfCandidates[csrfCandidates.length - 1] || generateCsrfToken();
   setAuthCookies(
     res,
     {
@@ -794,12 +805,20 @@ export async function refreshSessionFromCookie(req: Request, res: Response) {
 }
 
 export async function revokeSessionOnLogout(req: Request, allSessions = false) {
-  const cookieAccess = parseCookie(req, SESSION_COOKIE_NAME);
-  const rawRefresh = parseCookie(req, REFRESH_COOKIE_NAME);
+  const cookieAccessTokens = parseCookieValues(req, SESSION_COOKIE_NAME);
+  const rawRefreshTokens = parseCookieValues(req, REFRESH_COOKIE_NAME);
   const authHeader = req.headers.authorization;
-  const accessToken =
-    authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : cookieAccess || '';
-  const claims = accessToken ? verifyJwtToken(accessToken) : null;
+  const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const accessCandidates = bearerToken ? [bearerToken, ...cookieAccessTokens] : cookieAccessTokens;
+
+  let claims: JwtClaims | null = null;
+  for (const candidate of accessCandidates) {
+    const verified = verifyJwtToken(candidate);
+    if (verified) {
+      claims = verified;
+      break;
+    }
+  }
 
   if (allSessions && claims?.userId) {
     await Promise.all([
@@ -813,9 +832,10 @@ export async function revokeSessionOnLogout(req: Request, allSessions = false) {
   if (claims?.sid) {
     await SessionModel.updateOne({ _id: claims.sid }, { $set: { revokedAt: new Date() } });
   }
-  if (rawRefresh) {
-    await SessionModel.updateOne(
-      { refreshTokenHash: hashOpaqueToken(rawRefresh) },
+  if (rawRefreshTokens.length > 0) {
+    const hashes = rawRefreshTokens.map((t) => hashOpaqueToken(t));
+    await SessionModel.updateMany(
+      { refreshTokenHash: { $in: hashes } },
       { $set: { revokedAt: new Date() } }
     );
   }
@@ -830,22 +850,36 @@ export async function revokeSessionOnLogout(req: Request, allSessions = false) {
  * NEVER echoes the raw JWT `token` back in JSON (preserves HttpOnly protection).
  */
 export async function resolveSessionFromRequest(req: Request, res: Response) {
-  const cookieToken = parseCookie(req, SESSION_COOKIE_NAME);
+  const cookieTokens = parseCookieValues(req, SESSION_COOKIE_NAME);
   const authHeader = req.headers.authorization;
-  const rawToken =
-    authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : cookieToken || '';
+  const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
-  let session = rawToken ? verifyJwtToken(rawToken) : null;
-  let csrfToken = parseCookie(req, CSRF_COOKIE_NAME) || '';
+  let session: JwtClaims | null = null;
+  let validCookieToken = '';
+  if (bearerToken) {
+    session = verifyJwtToken(bearerToken);
+  } else {
+    for (const candidate of cookieTokens) {
+      const verified = verifyJwtToken(candidate);
+      if (verified) {
+        session = verified;
+        validCookieToken = candidate;
+        break;
+      }
+    }
+  }
+
+  const csrfCandidates = parseCookieValues(req, CSRF_COOKIE_NAME);
+  let csrfToken = csrfCandidates[csrfCandidates.length - 1] || '';
 
   if (!session) {
     const refreshed = await refreshSessionFromCookie(req, res);
     if (!refreshed) return { authenticated: false };
     session = refreshed.claims;
     csrfToken = refreshed.csrfToken;
-  } else if (!csrfToken && cookieToken) {
+  } else if (!csrfToken && validCookieToken) {
     csrfToken = generateCsrfToken();
-    setAuthCookies(res, { accessToken: cookieToken, csrfToken, rememberMe: true }, req);
+    setAuthCookies(res, { accessToken: validCookieToken, csrfToken, rememberMe: true }, req);
   }
 
   const rawCompHeader = req.headers['x-company-id'];

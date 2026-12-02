@@ -146,6 +146,14 @@ export const authStrictRateLimit = createRateLimiter({
   message: 'Too many authentication attempts. Please wait 15 minutes and try again.',
 });
 
+/** Dedicated token refresh limiter (60 requests / 15 min per IP) so silent refreshes do not exhaust login attempts. */
+export const authRefreshRateLimit = createRateLimiter({
+  bucket: 'auth-refresh',
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  message: 'Too many session refresh attempts. Please wait a moment and try again.',
+});
+
 /** Registration & password reset limiter (5 requests / 15 min per IP). */
 export const authSensitiveRateLimit = createRateLimiter({
   bucket: 'auth-sensitive',
