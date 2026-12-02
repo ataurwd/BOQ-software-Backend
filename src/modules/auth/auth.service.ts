@@ -798,7 +798,12 @@ export async function changeOwnPassword(
   setAuthCookies(res, { accessToken, csrfToken, rememberMe: true }, req);
   warmCache.invalidatePrefix(`authctx:${authUser.userId}:`);
 
-  return { ok: true, message: 'Password updated successfully. Other active sessions were signed out.' };
+  return {
+    ok: true,
+    accessToken,
+    csrfToken,
+    message: 'Password updated successfully. Other active sessions were signed out.',
+  };
 }
 
 /** Rotates the HttpOnly refresh cookie and mints a fresh 15-minute access cookie. */
@@ -892,6 +897,7 @@ export async function refreshSessionFromCookie(req: Request, res: Response) {
       tv: Number(userRow.tokenVersion || 1),
       mtv: Number(memRow.tokenVersion || 1),
     },
+    accessToken,
     csrfToken: existingCsrf,
   };
 }
@@ -964,11 +970,13 @@ export async function resolveSessionFromRequest(req: Request, res: Response) {
   const csrfCandidates = parseCookieValues(req, CSRF_COOKIE_NAME);
   let csrfToken = csrfCandidates[csrfCandidates.length - 1] || '';
 
+  let refreshedAccessToken: string | undefined;
   if (!session) {
     const refreshed = await refreshSessionFromCookie(req, res);
     if (!refreshed) return { authenticated: false };
     session = refreshed.claims;
     csrfToken = refreshed.csrfToken;
+    refreshedAccessToken = refreshed.accessToken;
   } else if (!csrfToken && validCookieToken) {
     csrfToken = generateCsrfToken();
     setAuthCookies(res, { accessToken: validCookieToken, csrfToken, rememberMe: true }, req);
@@ -1057,6 +1065,7 @@ export async function resolveSessionFromRequest(req: Request, res: Response) {
   return {
     authenticated: true,
     csrfToken,
+    ...(refreshedAccessToken ? { accessToken: refreshedAccessToken } : {}),
     user: {
       id: userRow.id,
       email: userRow.email,

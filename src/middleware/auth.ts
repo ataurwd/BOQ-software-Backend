@@ -358,7 +358,7 @@ export function setSessionCookie(res: Response, token: string, rememberMe = true
   setAuthCookies(res, { accessToken: token, csrfToken: generateCsrfToken(), rememberMe }, req);
 }
 
-export function clearSessionCookie(res: Response, req?: Request) {
+export function clearSessionCookie(res: Response, req?: Request, opts?: { clearSiteData?: boolean }) {
   const secure = isSecureContext(req);
   res.setHeader('Set-Cookie', [
     formatCookie(SESSION_COOKIE_NAME, '', { path: '/', maxAge: 0, httpOnly: true, secure }),
@@ -370,8 +370,8 @@ export function clearSessionCookie(res: Response, req?: Request) {
     `${CSRF_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`,
     `${REFRESH_COOKIE_NAME}=; Path=/api; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`,
   ]);
-  if (secure) {
-    res.setHeader('Clear-Site-Data', '"cookies", "storage"');
+  if (secure && opts?.clearSiteData) {
+    res.setHeader('Clear-Site-Data', '"cookies"');
   }
 }
 

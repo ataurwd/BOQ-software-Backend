@@ -769,6 +769,8 @@ adminRouter.patch(
 
     // If the admin updated their own password, immediately re-issue their access cookie with the new tokenVersion
     // so their active session continues smoothly while other devices are revoked.
+    let reissuedAccessToken: string | undefined;
+    let reissuedCsrfToken: string | undefined;
     if (isSelf && revokeSessions) {
       const accessToken = signJwtToken({
         userId: u.userId,
@@ -786,6 +788,8 @@ adminRouter.patch(
       const csrfCandidates = parseCookieValues(req, CSRF_COOKIE_NAME);
       const csrfToken = csrfCandidates[csrfCandidates.length - 1] || generateCsrfToken();
       setAuthCookies(res, { accessToken, csrfToken, rememberMe: true }, req);
+      reissuedAccessToken = accessToken;
+      reissuedCsrfToken = csrfToken;
     }
 
     await createDoc(AuditLogModel, {
@@ -799,7 +803,11 @@ adminRouter.patch(
     });
 
     warmCache.invalidatePrefix(`authctx:${target.userId}:`);
-    res.json({ ok: true, sessionsRevoked: revokeSessions });
+    res.json({
+      ok: true,
+      sessionsRevoked: revokeSessions,
+      ...(reissuedAccessToken ? { accessToken: reissuedAccessToken, csrfToken: reissuedCsrfToken } : {}),
+    });
   })
 );
 

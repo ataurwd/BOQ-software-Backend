@@ -67,6 +67,7 @@ authRouter.post(
     );
     setAuthCookies(res, data.issued, req);
     res.json({
+      accessToken: data.issued.accessToken,
       csrfToken: data.csrfToken,
       user: data.user,
       company: data.company,
@@ -96,6 +97,7 @@ authRouter.post(
     }
     setAuthCookies(res, result.issued, req);
     res.json({
+      accessToken: result.issued.accessToken,
       csrfToken: result.csrfToken,
       user: result.user,
       companyId: result.companyId,
@@ -116,6 +118,7 @@ authRouter.post(
     );
     setAuthCookies(res, data.issued, req);
     res.json({
+      accessToken: data.issued.accessToken,
       csrfToken: data.csrfToken,
       user: data.user,
       companyId: data.companyId,
@@ -142,6 +145,7 @@ authRouter.post(
     );
     setAuthCookies(res, data.issued, req);
     res.status(201).json({
+      accessToken: data.issued.accessToken,
       csrfToken: data.csrfToken,
       user: data.user,
       company: data.company,
@@ -164,6 +168,7 @@ authRouter.post(
     );
     setAuthCookies(res, data.issued, req);
     res.json({
+      accessToken: data.issued.accessToken,
       csrfToken: data.csrfToken,
       user: data.user,
       company: data.company,
@@ -216,7 +221,7 @@ authRouter.post(
       clearSessionCookie(res, req);
       throw new HttpError(401, 'Session expired. Please sign in again.');
     }
-    res.json({ authenticated: true, csrfToken: refreshed.csrfToken });
+    res.json({ authenticated: true, accessToken: refreshed.accessToken, csrfToken: refreshed.csrfToken });
   })
 );
 
@@ -227,7 +232,7 @@ authRouter.post(
       throw new HttpError(403, 'Cross-site logout rejected');
     }
     await revokeSessionOnLogout(req, Boolean(req.body?.allSessions));
-    clearSessionCookie(res, req);
+    clearSessionCookie(res, req, { clearSiteData: true });
     res.json({ ok: true });
   })
 );
