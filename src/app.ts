@@ -113,6 +113,9 @@ export function createApp() {
   app.get('/', healthHandler);
   app.get('/api/health', healthHandler);
   app.get('/api/v1/health', healthHandler);
+  app.get('/robots.txt', (_req: Request, res: Response) => {
+    res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+  });
 
   const ensureDbMiddleware: express.RequestHandler = async (_req, res, next) => {
     if (!isMongoConnected()) {
@@ -144,4 +147,5 @@ export function createApp() {
 }
 
 const app = createApp();
+
 export default app;

@@ -8,8 +8,8 @@ Node.js, TypeScript, Express, and MongoDB (Mongoose) API server for **BOQ WIZ** 
 - **Database:** MongoDB via Mongoose (`Decimal.js` / BigInt precision, Zod validation, serverless global connection pool caching, compound indexes)
 - **Auth & RBAC:** Standard HS256 **JWT** (`jsonwebtoken`), salted `scrypt` password hashing, Firebase Admin token verification, DB-backed 9 RBAC roles with warm TTL cache
 - **Modular Structure:**
-  - `api/index.ts` & `vercel.json` — Vercel serverless entrypoint & catch-all rewrite
-  - `src/app.ts` & `src/server.ts` — Express app factory (`compression`, CORS, `Server-Timing`) & local runner
+  - `src/app.ts` & `vercel.json` — Express app factory & Vercel native Express entrypoint (`dist/src/app.js`)
+  - `src/server.ts` — Local development HTTP server runner
   - `src/config/env.ts` — Centralized typed environment configuration
   - `src/lib/cache.ts` — Bounded warm-isolate TTL cache with request coalescing
   - `src/modules/` — Domain routers & services (`auth`, `admin`, `crm`, `projects`, `boq`, `materials`, `quotations`, `procurement`, `accounting`)
@@ -38,7 +38,7 @@ Node.js, TypeScript, Express, and MongoDB (Mongoose) API server for **BOQ WIZ** 
 
 ## Deploying to Vercel
 
-1. Import the `BOQ-software-Backend` repository into Vercel (keep **Root Directory** at the repository root — `vercel.json`, `api/index.ts`, `public/robots.txt`, and `.vercelignore` are pre-configured).
+1. Import the `BOQ-software-Backend` repository into Vercel (keep **Root Directory** at the repository root — `vercel.json` uses Vercel's native Express preset compiling to `dist/src/app.js`).
 2. Add **Environment Variables** in **Vercel Project Settings → Environment Variables** (Production):
    - `NODE_ENV` = `production`
    - `MONGODB_URI` = Your MongoDB Atlas connection URI *(ensure MongoDB Atlas **Network Access** allows `0.0.0.0/0` for Vercel dynamic IPs)*

@@ -20,7 +20,7 @@ jobs:
             echo "ERROR: Environment file with secrets must not be committed!"
             exit 1
           fi
-          if git grep -nE 'mongodb\+srv://[^/\s]+:[^@\s]+@|-----BEGIN (RSA |EC |)PRIVATE KEY-----' -- 'src/' 'api/'; then
+          if git grep -nE 'mongodb\+srv://[^/\s]+:[^@\s]+@|-----BEGIN (RSA |EC |)PRIVATE KEY-----' -- 'src/'; then
             echo "ERROR: Hardcoded credential or private key detected!"
             exit 1
           fi
