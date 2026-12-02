@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { Decimal } from 'decimal.js';
 import {
   QuotationModel,
@@ -52,7 +53,7 @@ quotationsRouter.get(
       ProjectModel.find({ companyId: u.companyId }).select('name').lean(),
       ClientModel.find({ companyId: u.companyId }).select('name address phone').lean(),
       qtnIds.length > 0
-        ? QuotationItemModel.find({ companyId: u.companyId, quotationId: { $in: qtnIds } })
+        ? QuotationItemModel.find({ companyId: u.companyId, quotationId: mongoose.trusted({ $in: qtnIds }) })
             .sort({ sortOrder: 1 })
             .lean()
         : Promise.resolve([]),

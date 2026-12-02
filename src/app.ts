@@ -98,7 +98,10 @@ export function createApp() {
     next();
   });
 
-  const healthHandler = (_req: Request, res: Response) => {
+  const healthHandler = async (_req: Request, res: Response) => {
+    if (process.env.VERCEL && !isMongoConnected() && env.mongodbUri) {
+      await connectMongoDB().catch(() => {});
+    }
     res.json({
       status: 'ok',
       database: isMongoConnected() ? 'connected' : 'disconnected',

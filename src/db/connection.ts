@@ -58,6 +58,7 @@ export async function connectMongoDB(): Promise<boolean> {
       await mongoose.connect(env.mongodbUri, {
         maxPoolSize: 10,
         minPoolSize: 1,
+        maxIdleTimeMS: 60000,
         serverSelectionTimeoutMS: 5000,
         connectTimeoutMS: 5000,
         socketTimeoutMS: 30000,

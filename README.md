@@ -38,12 +38,25 @@ Node.js, TypeScript, Express, and MongoDB (Mongoose) API server for **BOQ WIZ** 
 
 ## Deploying to Vercel
 
-1. Set the Vercel project **Root Directory** cleanly to this backend repository root (already configured via `vercel.json` + `api/index.ts`).
-2. Add environment variables in Vercel Project Settings:
-   - `NODE_ENV=production`
-   - `MONGODB_URI`
-   - `JWT_SECRET` (or `SESSION_SECRET`)
-   - `FRONTEND_URL` (and optional `CORS_ORIGINS` comma-separated URLs)
-3. **Latency Optimization (`<= 80ms` target):**
-   - Set **Vercel Function Region** (*Project Settings -> Functions -> Function Region*) to match your **MongoDB Atlas cluster region** (e.g., `sin1` Singapore for `ap-southeast-1`, `bom1` Mumbai for `ap-south-1`, `iad1` US East for `us-east-1`). In-region warm invocations reuse the pooled MongoDB socket, stateless JWT verification (`<1ms`), and warm TTL metadata cache without cold handshakes.
-   - Note: First cold-start invocations initialize TLS/SCRAM connections and naturally exceed 80ms; keep `Fluid Compute` enabled on Vercel to maximize warm container reuse.
+1. Import the `BOQ-software-Backend` repository into Vercel (keep **Root Directory** at the repository root — `vercel.json`, `api/index.ts`, `public/robots.txt`, and `.vercelignore` are pre-configured).
+2. Add **Environment Variables** in **Vercel Project Settings → Environment Variables** (Production):
+   - `NODE_ENV` = `production`
+   - `MONGODB_URI` = Your MongoDB Atlas connection URI *(ensure MongoDB Atlas **Network Access** allows `0.0.0.0/0` for Vercel dynamic IPs)*
+   - `JWT_SECRET` = Strong 64+ random hex string (generate via `node -e "console.log(require('crypto').randomBytes(64).toString('hex'))"`)
+   - `FRONTEND_URL` = Your deployed frontend URL (e.g. `https://your-frontend.vercel.app`, no trailing slash)
+   - `APP_BASE_URL` = Same as `FRONTEND_URL`
+   - `CORS_ORIGINS` = Exact comma-separated allowed frontend origins (e.g. `https://your-frontend.vercel.app`)
+   - `COOKIE_SAME_SITE`:
+     - Set `lax` if your frontend proxies `/api/*` via Vercel rewrites (recommended for first-party cookies)
+     - Set `none` if your frontend calls the backend directly on a separate domain via `VITE_API_URL`
+   - `ENABLE_DEMO_MODE` = `false`
+   - Optional: `RESEND_API_KEY`, `EMAIL_FROM`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `FIREBASE_PROJECT_ID`, `GEMINI_API_KEY`
+3. **Sync MongoDB indexes** once before production cutover (production runs with `autoIndex: false`):
+   ```bash
+   npm run db:sync-indexes
+   ```
+4. **Latency Optimization (`<= 80ms` target):**
+   - Set **Vercel Function Region** (*Project Settings → Functions → Function Region*) to match your **MongoDB Atlas cluster region** (e.g., `sin1` Singapore for `ap-southeast-1`, `bom1` Mumbai for `ap-south-1`).
+   - Keep **Fluid Compute** enabled on Vercel to maximize warm container reuse.
+5. **Post-deploy verification:**
+   - Open `https://<your-backend>.vercel.app/api/health` and confirm `{"status":"ok","database":"connected","timezone":"Asia/Dhaka","version":"2.0.0"}`.

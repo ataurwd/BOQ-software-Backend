@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import {
   ProjectModel,
   ClientModel,
@@ -114,7 +115,7 @@ boqRouter.get(
       ProjectModel.find({ companyId: u.companyId }).select('name projectCode clientId address').lean(),
       ClientModel.find({ companyId: u.companyId }).select('name phone email address').lean(),
       headerIds.length > 0
-        ? BoqVersionModel.find({ companyId: u.companyId, boqHeaderId: { $in: headerIds } }).lean()
+        ? BoqVersionModel.find({ companyId: u.companyId, boqHeaderId: mongoose.trusted({ $in: headerIds }) }).lean()
         : Promise.resolve([]),
     ]);
 
@@ -513,7 +514,7 @@ boqRouter.put(
         const dup = await BoqHeaderModel.findOne({
           companyId: u.companyId,
           boqCode: cleanBoqCode,
-          _id: { $ne: header.id },
+          _id: mongoose.trusted({ $ne: header.id }),
         }).lean();
         if (dup) {
           throw new HttpError(409, `BOQ Reference # "${cleanBoqCode}" already exists.`);
@@ -734,8 +735,8 @@ boqRouter.delete(
     await runInTransaction(async (session) => {
       const opt = sessionOpt(session);
       if (verIds.length > 0) {
-        await BoqItemModel.deleteMany({ boqVersionId: { $in: verIds }, companyId: u.companyId }, opt);
-        await BoqSectionModel.deleteMany({ boqVersionId: { $in: verIds }, companyId: u.companyId }, opt);
+        await BoqItemModel.deleteMany({ boqVersionId: mongoose.trusted({ $in: verIds }), companyId: u.companyId }, opt);
+        await BoqSectionModel.deleteMany({ boqVersionId: mongoose.trusted({ $in: verIds }), companyId: u.companyId }, opt);
       }
       await BoqVersionModel.deleteMany({ boqHeaderId: header.id, companyId: u.companyId }, opt);
       await BoqHeaderModel.deleteOne({ _id: header.id, companyId: u.companyId }, opt);

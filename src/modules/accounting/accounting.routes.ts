@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { Decimal } from 'decimal.js';
 import {
   ProjectModel,
@@ -648,7 +649,7 @@ accountingRouter.get(
     const payIds = payRaw.map((p: any) => String(p._id));
     const [allocRaw, projRaw, cliRaw, supRaw] = await Promise.all([
       payIds.length > 0
-        ? PaymentAllocationModel.find({ companyId: u.companyId, paymentId: { $in: payIds } })
+        ? PaymentAllocationModel.find({ companyId: u.companyId, paymentId: mongoose.trusted({ $in: payIds }) })
             .select('paymentId allocatedAmount')
             .lean()
         : Promise.resolve([]),
@@ -1163,7 +1164,7 @@ accountingRouter.post(
     const uniqueAccountIds = Array.from(new Set(lines.map((l: any) => requireStringId(l.accountId, 'accountId'))));
     const foundAccounts = await ChartOfAccountModel.find({
       companyId: u.companyId,
-      _id: { $in: uniqueAccountIds },
+      _id: mongoose.trusted({ $in: uniqueAccountIds }),
     })
       .select('_id')
       .lean();
@@ -1589,10 +1590,10 @@ accountingRouter.delete(
 
       await Promise.all([
         jeIds.length > 0
-          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: { $in: jeIds } }, opt)
+          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: mongoose.trusted({ $in: jeIds }) }, opt)
           : Promise.resolve(),
         jeIds.length > 0
-          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: { $in: jeIds } }, opt)
+          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: mongoose.trusted({ $in: jeIds }) }, opt)
           : Promise.resolve(),
         PaymentAllocationModel.deleteMany({ companyId: u.companyId, invoiceId: inv.id }, opt),
         CreditNoteModel.updateMany({ companyId: u.companyId, invoiceId: inv.id }, { $set: { invoiceId: null } }, opt),
@@ -1643,10 +1644,10 @@ accountingRouter.delete(
 
       await Promise.all([
         jeIds.length > 0
-          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: { $in: jeIds } }, opt)
+          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: mongoose.trusted({ $in: jeIds }) }, opt)
           : Promise.resolve(),
         jeIds.length > 0
-          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: { $in: jeIds } }, opt)
+          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: mongoose.trusted({ $in: jeIds }) }, opt)
           : Promise.resolve(),
         CreditNoteModel.deleteOne({ _id: cn.id, companyId: u.companyId }, opt),
         createDoc(
@@ -1689,7 +1690,7 @@ accountingRouter.delete(
           {
             companyId: u.companyId,
             referenceId: pay.id,
-            referenceType: { $in: ['Payment', 'PaymentAllocation'] },
+            referenceType: mongoose.trusted({ $in: ['Payment', 'PaymentAllocation'] }),
           },
           null,
           opt
@@ -1750,10 +1751,10 @@ accountingRouter.delete(
       const jeIds = jes.map((j) => j.id);
       await Promise.all([
         jeIds.length > 0
-          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: { $in: jeIds } }, opt)
+          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: mongoose.trusted({ $in: jeIds }) }, opt)
           : Promise.resolve(),
         jeIds.length > 0
-          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: { $in: jeIds } }, opt)
+          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: mongoose.trusted({ $in: jeIds }) }, opt)
           : Promise.resolve(),
         PaymentAllocationModel.deleteMany({ companyId: u.companyId, paymentId: pay.id }, opt),
         PaymentModel.deleteOne({ _id: pay.id, companyId: u.companyId }, opt),

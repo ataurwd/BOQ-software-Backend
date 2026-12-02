@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { Decimal } from 'decimal.js';
 import {
   ExpenseModel,
@@ -681,7 +682,7 @@ procurementRouter.delete(
           {
             companyId: u.companyId,
             referenceId: exp.id,
-            referenceType: { $in: ['Expense', 'ExpenseSettlement'] },
+            referenceType: mongoose.trusted({ $in: ['Expense', 'ExpenseSettlement'] }),
           },
           null,
           opt
@@ -714,10 +715,10 @@ procurementRouter.delete(
       const jeIds = jes.map((j) => j.id);
       await Promise.all([
         jeIds.length > 0
-          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: { $in: jeIds } }, opt)
+          ? JournalEntryLineModel.deleteMany({ companyId: u.companyId, journalEntryId: mongoose.trusted({ $in: jeIds }) }, opt)
           : Promise.resolve(),
         jeIds.length > 0
-          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: { $in: jeIds } }, opt)
+          ? JournalEntryModel.deleteMany({ companyId: u.companyId, _id: mongoose.trusted({ $in: jeIds }) }, opt)
           : Promise.resolve(),
         PaymentAllocationModel.deleteMany({ companyId: u.companyId, expenseId: exp.id }, opt),
         ExpenseApprovalModel.deleteMany({ companyId: u.companyId, expenseId: exp.id }, opt),

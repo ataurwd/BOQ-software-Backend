@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import {
   ProjectModel,
   ClientModel,
@@ -504,7 +505,7 @@ projectsRouter.patch(
       // Atomic status transition inside transaction prevents concurrent double-approval race
       const updatedVo = normalizeDoc<any>(
         await VariationOrderModel.findOneAndUpdate(
-          { _id: vo.id, companyId: u.companyId, status: { $ne: 'Approved' } },
+          { _id: vo.id, companyId: u.companyId, status: mongoose.trusted({ $ne: 'Approved' }) },
           { $set: { status: 'Approved', approvedBy: u.userId, approvedAt: new Date() } },
           { new: true, ...opt }
         ).lean()

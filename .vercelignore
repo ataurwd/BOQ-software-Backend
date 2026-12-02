@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+dist/
+coverage/
+*.log
+*.test.ts
+src/**/*.test.ts
+.github/
+.git/
+firebase-applet-config.json
+README.md
