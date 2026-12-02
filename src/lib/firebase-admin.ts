@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { initializeApp, getApps } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import type { Auth } from 'firebase-admin/auth';
 import { env } from '../config/env.ts';
 
 function resolveFirebaseProjectId(): string | undefined {
@@ -32,8 +31,27 @@ function resolveFirebaseProjectId(): string | undefined {
 const resolvedProjectId = resolveFirebaseProjectId();
 export const isFirebaseAdminConfigured = Boolean(resolvedProjectId);
 
-if (!getApps().length) {
-  initializeApp(resolvedProjectId ? { projectId: resolvedProjectId } : undefined);
-}
+let cachedAdminAuthPromise: Promise<Auth> | null = null;
 
-export const adminAuth = getAuth();
+/**
+ * Lazily initializes Firebase Admin Auth only when Firebase sign-in is actually invoked,
+ * keeping serverless cold starts fast and avoiding eager loading of firebase-admin.
+ */
+export function getFirebaseAdminAuth(): Promise<Auth> {
+  if (!cachedAdminAuthPromise) {
+    cachedAdminAuthPromise = (async () => {
+      const [{ initializeApp, getApps }, { getAuth }] = await Promise.all([
+        import('firebase-admin/app'),
+        import('firebase-admin/auth'),
+      ]);
+      if (!getApps().length) {
+        initializeApp(resolvedProjectId ? { projectId: resolvedProjectId } : undefined);
+      }
+      return getAuth();
+    })().catch((err) => {
+      cachedAdminAuthPromise = null;
+      throw err;
+    });
+  }
+  return cachedAdminAuthPromise;
+}

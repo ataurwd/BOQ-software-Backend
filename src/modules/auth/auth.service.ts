@@ -20,7 +20,7 @@ import {
 } from '../../db/models.ts';
 import { bootstrapCompanyDefaults } from '../../db/bootstrap.ts';
 import { CacheKeys, warmCache } from '../../lib/cache.ts';
-import { adminAuth, isFirebaseAdminConfigured } from '../../lib/firebase-admin.ts';
+import { getFirebaseAdminAuth, isFirebaseAdminConfigured } from '../../lib/firebase-admin.ts';
 import { sendTransactionalEmail } from '../../lib/mailer.ts';
 import {
   buildOtpAuthUri,
@@ -434,6 +434,7 @@ export async function loginWithFirebaseIdToken(idToken: string, ipAddress = '', 
     throw new HttpError(400, 'Invalid Firebase ID token');
   }
 
+  const adminAuth = await getFirebaseAdminAuth();
   const decoded = await adminAuth.verifyIdToken(idToken, true);
   if (!decoded.email || decoded.email_verified !== true) {
     throw new HttpError(403, 'A verified email address is required for Google sign-in.');
